@@ -21,40 +21,46 @@ import Testing
         #expect(!FileProviderParser.isActionablePermanentFailure(item))
     }
 
-    @Test func oversizedCommandOutputIsRejected() async {
-        do {
-            _ = try await BoundedProcess.run(executable: URL(fileURLWithPath: "/usr/bin/printf"), arguments: ["%010000d", "1"], timeout: 2, outputLimit: 100)
-            Issue.record("Output above the cap must not be accepted")
-        } catch { #expect(error.localizedDescription.contains("limit")) }
-    }
-
-    @Test func timeoutKeepsChildSlotUntilActualExit() async throws {
-        let program = URL(fileURLWithPath: "/bin/sleep")
-        let started = Date()
-        do {
-            _ = try await BoundedProcess.run(executable: program, arguments: ["0.3"], timeout: 0.02)
-            Issue.record("A slow child must time out")
-        } catch { #expect(error.localizedDescription.contains("timed out")) }
-        #expect(Date().timeIntervalSince(started) < 1)
-        do {
-            _ = try await BoundedProcess.run(executable: program, arguments: ["0.3"], timeout: 1)
-            Issue.record("A timed-out child must still own its admission slot")
-        } catch { #expect(error.localizedDescription.contains("still running")) }
-        try await Task.sleep(for: .milliseconds(400))
-        let finished = try await BoundedProcess.run(executable: program, arguments: ["0.3"], timeout: 1)
-        #expect(finished.exitCode == 0)
-    }
-
-    @Test func aBurstWaitsForAFreeSlotInsteadOfFailing() async throws {
-        let program = URL(fileURLWithPath: "/bin/sleep")
-        // Distinct arguments are distinct checks; the fifth must wait for one of the first four.
-        let busy = (0..<4).map { index in
-            Task { try await BoundedProcess.run(executable: program, arguments: ["0.4\(index + 1)"], timeout: 5) }
+    /// These share the process-wide pool of four command slots, so they run one at a time.
+    @Suite(.serialized) struct CommandSlots {
+        @Test func oversizedCommandOutputIsRejected() async {
+            do {
+                // The timeout only bounds a stalled runner: printf finishes at once.
+                _ = try await BoundedProcess.run(executable: URL(fileURLWithPath: "/usr/bin/printf"), arguments: ["%010000d", "1"], timeout: 30, outputLimit: 100)
+                Issue.record("Output above the cap must not be accepted")
+            } catch { #expect(error.localizedDescription.contains("limit")) }
         }
-        try await Task.sleep(for: .milliseconds(100))
-        let waited = try await BoundedProcess.run(executable: program, arguments: ["0.05"], timeout: 5)
-        #expect(waited.exitCode == 0)
-        for task in busy { #expect(try await task.value.exitCode == 0) }
+
+        @Test func timeoutKeepsChildSlotUntilActualExit() async throws {
+            let held = try HeldCommands(); defer { held.remove() }
+            do {
+                _ = try await held.run("slow", timeout: 0.1)
+                Issue.record("A slow child must time out")
+            } catch { #expect(error.localizedDescription.contains("timed out")) }
+            // The child cannot exit before release(), so the caller above came back at the timeout
+            // rather than at exit, and the child still owns its admission slot.
+            do {
+                _ = try await held.run("slow", timeout: 1)
+                Issue.record("A timed-out child must still own its admission slot")
+            } catch { #expect(error.localizedDescription.contains("still running")) }
+            try held.release()
+            #expect(try await held.runAfterSlotFrees("slow").exitCode == 0)
+        }
+
+        @Test func aBurstWaitsForAFreeSlotInsteadOfFailing() async throws {
+            let held = try HeldCommands(); defer { held.remove() }
+            // Distinct arguments are distinct checks; four held children fill every slot.
+            let names = (1...4).map { "busy-\($0)" }
+            let busy = names.map { name in Task { try await held.run(name, timeout: 30) } }
+            try await held.waitUntilStarted(names)
+            // Every slot stays held until release(), so a fifth check that asks before then must wait
+            // for one rather than fail.
+            let fifth = Task { try await held.run("fifth", timeout: 30) }
+            try await Task.sleep(for: .milliseconds(200))
+            try held.release()
+            #expect(try await fifth.value.exitCode == 0)
+            for task in busy { #expect(try await task.value.exitCode == 0) }
+        }
     }
 
     @Test func parserRejectsMalformedOptionalSafetyFields() {
@@ -212,4 +218,40 @@ private struct ExportFixture: Sendable {
         try Data(repeating: 42, count: 5 * 1024 * 1024).write(to: source)
     }
     func remove() { try? FileManager.default.removeItem(at: root) }
+}
+
+/// Shell children that hold their command slot until the test releases them, so slot tests follow the
+/// children's state instead of how quickly a busy runner schedules the test. Each exits on release(),
+/// when its directory is removed, or after about 30 s, so a regression fails instead of hanging.
+private struct HeldCommands: Sendable {
+    private static let program = URL(fileURLWithPath: "/bin/sh")
+    private static let script = #"touch "$1/$2.started"; i=0; while [ -d "$1" ] && [ ! -e "$1/release" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done"#
+    let directory: URL
+    init() throws {
+        directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("held-commands-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+    func run(_ name: String, timeout: TimeInterval) async throws -> CommandResult {
+        try await BoundedProcess.run(executable: Self.program, arguments: ["-c", Self.script, "sh", directory.path, name], timeout: timeout)
+    }
+    /// Runs `name` again once its earlier child has exited and given back its slot.
+    func runAfterSlotFrees(_ name: String) async throws -> CommandResult {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while true {
+            do { return try await run(name, timeout: 30) }
+            catch let error where error.localizedDescription.contains("still running") && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+    }
+    /// A child marks itself started after its slot is taken, so this returns once all of them hold one.
+    func waitUntilStarted(_ names: [String]) async throws {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while !names.allSatisfy({ FileManager.default.fileExists(atPath: directory.appendingPathComponent("\($0).started").path) }) {
+            guard ContinuousClock.now < deadline else { throw MonitoringError.blocked(reason: "Held children did not start.") }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+    func release() throws { try Data().write(to: directory.appendingPathComponent("release")) }
+    func remove() { try? FileManager.default.removeItem(at: directory) }
 }

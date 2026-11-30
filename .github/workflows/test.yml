@@ -1,7 +1,9 @@
 name: Tests
 
 on:
+  # Pull requests run through pull_request; pushing only main keeps them from running twice.
   push:
+    branches: [main]
   pull_request:
 
 jobs:

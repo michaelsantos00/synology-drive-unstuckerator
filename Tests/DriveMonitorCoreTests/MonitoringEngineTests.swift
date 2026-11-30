@@ -374,6 +374,12 @@ import Darwin
         let fixture = try EngineFixture(directory: directory)
         try await fixture.start()
         for _ in 0..<5 { await fixture.engine.note(path: file.path) }
+        // Wait for the debounced check however slowly a busy runner schedules it, then leave several
+        // more debounce windows for any check the burst failed to collapse.
+        for _ in 0..<500 {
+            if await !fixture.runner.paths.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
         try await Task.sleep(for: .milliseconds(200))
         #expect(await fixture.runner.paths == [file.path])
         await fixture.engine.stop()
@@ -531,7 +537,10 @@ import Darwin
         #expect(fixture.watcher.stopCount > 0)
         try await fixture.engine.resume()
         fixture.watcher.push(file.path)
-        try await Task.sleep(for: .milliseconds(200))
+        for _ in 0..<500 {
+            if await !fixture.runner.paths.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
         #expect(await fixture.runner.paths.count >= 1)
         #expect(await fixture.runner.paths.allSatisfy { $0 == file.path })
         #expect(fixture.watcher.startCount == 2)
