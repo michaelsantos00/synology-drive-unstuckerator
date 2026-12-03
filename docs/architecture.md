@@ -53,11 +53,11 @@ The UI reads snapshots from the repository. It does not parse `fileproviderctl` 
 
 ## Menu-bar app
 
-`LSUIElement` is set, so the running app stays in the menu bar instead of taking a Dock tile. The bundle still has an application icon. That icon is what Finder shows and what the open menu uses at the top. The menu-bar glyph is a separate template drawing of a D with a check, so it follows the menu bar's light or dark style. A small badge is drawn into that template when monitoring is paused or a folder or provider cannot be read; the attention count is shown as text beside it.
+`LSUIElement` is set, so the running app stays in the menu bar instead of taking a Dock tile. The bundle still has an application icon. That icon is what Finder shows and what Welcome uses at the top. The menu-bar glyph is a separate template drawing of a D with a check, so it follows the menu bar's light or dark style. A small badge is drawn into that template when monitoring is paused or a folder or provider cannot be read; the attention count is shown as text beside it.
 
 Scenes:
 
-- `MenuBarExtra` (window style): state at a glance, notices, up to three files from Attention, Checking, Repairing, or Recent, and Scan Now, Pause, Activity, Settings, and More. Rows open their file in Activity; Fix and Undo stay on the row. The panel never presents sheets.
+- `MenuBarExtra` (menu style): a native menu with the state, notices, up to five files that need attention, and Checking, Repairing, and Recent submenus with their counts, then Scan Now, Pause, Activity, Settings, and Quit. Each file is a submenu with its status and actions; Show Details opens it in Activity. Menus neither wrap nor truncate, so `MenuText` shortens long names and splits notices into lines. Clear History uses an app-modal alert, because the menu has no window for a sheet.
 - `Window` "Activity": a sidebar of queues, Recovery, and history; a sortable `Table` of files or an event log; and an inspector with the selected file's explanation, copies, recovery choices, history, and technical details. Search filters the current list.
 - `Window` "Welcome": first-run setup. It opens when no folder is configured after launch, and when the app is opened again while it runs without a folder.
 - `Settings`: General, Folders (a list with + and −, drag to add, and a per-folder editor), and Diagnostics.

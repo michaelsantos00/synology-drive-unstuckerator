@@ -29,12 +29,13 @@ public struct SynologyDriveMonitorApp: App {
     }
 
     public var body: some Scene {
+        // A native menu, not a window: it sizes, highlights, and closes like the system's own menu bar items.
         MenuBarExtra {
-            MonitorPopover(model: model)
+            MonitorMenu(model: model)
         } label: {
             MenuBarLabel(model: model)
         }
-        .menuBarExtraStyle(.window)
+        .menuBarExtraStyle(.menu)
 
         Window("Activity", id: AppWindowID.activity.rawValue) {
             ActivityView(model: model)
