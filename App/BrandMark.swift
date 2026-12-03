@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Polished dock artwork shown in the open menu.
+/// Polished dock artwork shown in Welcome.
 struct DockMark: View {
     var side: CGFloat = 44
 
