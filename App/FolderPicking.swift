@@ -25,17 +25,33 @@ public enum FolderPicking {
     /// Git recovery has its own scope. Classic Synology Drive sync folders may live outside
     /// `~/Library/CloudStorage`, so this picker intentionally has no CloudStorage validator.
     public static func pickGitRecoveryFolder() -> URL? {
+        gitFolders(title: "Choose a Git Folder", message: "Include current and future repositories in this folder and its subfolders.",
+                   prompt: "Add Folder", multiple: false).first
+    }
+
+    public static func pickGitRecoveryFolders() -> [URL] {
+        gitFolders(title: "Choose Git Folders", message: "Include current and future repositories in each folder and its subfolders.",
+                   prompt: "Add Folders", multiple: true)
+    }
+
+    static func pickGitSearchFolder() -> URL? {
+        gitFolders(title: "Find Repositories", message: "Choose a folder to search. You can then select individual repositories to add.",
+                   prompt: "Search", multiple: false).first
+    }
+
+    private static func gitFolders(title: String, message: String, prompt: String, multiple: Bool) -> [URL] {
         let panel = NSOpenPanel()
-        panel.title = "Choose a Folder Containing Git Repositories"
-        panel.message = "Choose a Code folder or an individual repository. Only validated read-only Git object and pack files can be repaired."
-        panel.prompt = "Add Git Folder"
+        panel.title = title
+        panel.message = message
+        panel.prompt = prompt
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = multiple
+        panel.resolvesAliases = false
         panel.canCreateDirectories = false
         panel.directoryURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
         NSApp?.activate()
-        return panel.runModal() == .OK ? panel.url : nil
+        return panel.runModal() == .OK ? panel.urls : []
     }
 
     public static func exportDiagnostic(_ text: String) throws {

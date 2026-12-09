@@ -4,14 +4,56 @@ import Foundation
 /// File Provider folders: Synology Drive can sync a Git checkout that is not under CloudStorage.
 public struct GitSyncRecoverySettings: Codable, Equatable, Sendable {
     public var isEnabled: Bool
+    /// Recursively includes repositories created under these folders in the future.
     public var roots: [String]
+    /// Individually selected working directories. Each covers its own object store only.
+    public var repositories: [String]
 
-    public init(isEnabled: Bool = false, roots: [String] = []) {
+    public init(isEnabled: Bool = false, roots: [String] = [], repositories: [String] = []) {
         self.isEnabled = isEnabled
         self.roots = roots
+        self.repositories = repositories
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        isEnabled = try values.decode(Bool.self, forKey: .isEnabled)
+        roots = try values.decode([String].self, forKey: .roots)
+        repositories = try values.decodeIfPresent([String].self, forKey: .repositories) ?? []
+    }
+
+    public var hasFolders: Bool { !roots.isEmpty || !repositories.isEmpty }
+
+    public func coveringFolder(for path: String) -> String? {
+        roots.lazy.filter { path == $0 || path.hasPrefix($0 + "/") }.max { $0.count < $1.count }
+    }
+
+    public func coversRepository(_ path: String) -> Bool {
+        repositories.contains(path) || coveringFolder(for: path) != nil
+    }
+
+    func root(forGitFile path: String) -> String? {
+        // A selected repository can itself contain other working trees. Match the owner of
+        // the innermost .git/objects store before falling back to recursive folder coverage.
+        if !repositories.isEmpty, let store = path.range(of: "/.git/objects/", options: .backwards) {
+            let repository = String(path[..<store.lowerBound])
+            if repositories.contains(repository) { return repository }
+        }
+        return coveringFolder(for: path)
     }
 
     public static let disabled = GitSyncRecoverySettings()
+}
+
+public struct GitFolderAddition: Equatable, Sendable {
+    public var added: [String]
+    /// Each skipped path and the configured folder or repository that already covers it.
+    public var covered: [String: String]
+
+    public init(added: [String] = [], covered: [String: String] = [:]) {
+        self.added = added
+        self.covered = covered
+    }
 }
 
 public enum GitSyncRecoveryState: String, Codable, Equatable, Sendable {

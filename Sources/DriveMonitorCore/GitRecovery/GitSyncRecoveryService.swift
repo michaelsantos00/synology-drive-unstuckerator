@@ -140,19 +140,55 @@ public actor GitSyncRecoveryService {
     }
 
     public func addRoot(_ url: URL) async throws {
-        let path = try Self.authorizedRoot(url)
+        _ = try await addFolders([url])
+    }
+
+    public func addFolders(_ urls: [URL], repositoriesOnly: Bool = false) async throws -> GitFolderAddition {
+        // Process ancestors first so picking a parent and child together has the same result
+        // in either Finder selection order. Commit the batch only after all paths validate.
+        let paths = try Set(urls.map(Self.authorizedRoot)).sorted()
+        var result = GitFolderAddition()
         var updated = settings
-        guard !updated.roots.contains(path) else { return }
-        updated.roots = (updated.roots + [path]).sorted()
+        var repositories = Set(settings.repositories)
+        for path in paths {
+            if let parent = updated.coveringFolder(for: path) {
+                result.covered[path] = parent
+                continue
+            }
+            if repositoriesOnly {
+                guard repositories.insert(path).inserted else {
+                    result.covered[path] = path
+                    continue
+                }
+                try GitRepositoryDiscovery.validateRepository(URL(fileURLWithPath: path, isDirectory: true))
+            } else {
+                updated.roots.append(path)
+            }
+            result.added.append(path)
+        }
+        guard !result.added.isEmpty else { return result }
+        updated.roots.sort()
+        updated.repositories = repositories.sorted()
+        let firstFolders = !settings.hasFolders
         try saveSettings(updated)
         settings = updated
-        if settings.isEnabled && updated.roots.count == 1 { logTail.seekToRecent() }
+        if settings.isEnabled && firstFolders { logTail.seekToRecent() }
         await emitSnapshot()
+        return result
     }
 
     public func removeRoot(_ path: String) async throws {
+        try await removeFolder(path, repositoriesOnly: false)
+    }
+
+    public func removeRepository(_ path: String) async throws {
+        try await removeFolder(path, repositoriesOnly: true)
+    }
+
+    private func removeFolder(_ path: String, repositoriesOnly: Bool) async throws {
         var updated = settings
-        updated.roots.removeAll { $0 == path }
+        if repositoriesOnly { updated.repositories.removeAll { $0 == path } }
+        else { updated.roots.removeAll { $0 == path } }
         let save = Result { try saveSettings(updated) }
         settings = updated
         sightings = sightings.filter { root(for: $0.key) != nil }
@@ -174,7 +210,7 @@ public actor GitSyncRecoveryService {
         }
         guard !isShuttingDown else { return }
         // A storage error blocks new grants. Existing grants still need their completion or timeout.
-        if active.isEmpty && (!journalUsable || !settings.isEnabled || settings.roots.isEmpty) { return }
+        if active.isEmpty && (!journalUsable || !settings.isEnabled || !settings.hasFolders) { return }
         let cutoff = now().addingTimeInterval(-failureWindow)
         for line in logTail.readNewLines() {
             guard let event = GitSyncLogParser.observation(line, calendar: calendar) else { continue }
@@ -274,7 +310,7 @@ public actor GitSyncRecoveryService {
                                                  download: download, startedAt: started, deadline: started.addingTimeInterval(completionTimeout))
             cooldowns[verified.path] = started.addingTimeInterval(60)
             lastError = nil
-            if !settings.isEnabled || !settings.roots.contains(root) {
+            if !settings.isEnabled || settings.root(forGitFile: verified.path) == nil {
                 await finish(path: verified.path, succeeded: false,
                              message: "Git recovery scope changed. The original permissions were restored.")
             } else {
@@ -383,9 +419,7 @@ public actor GitSyncRecoveryService {
 
     private func root(for path: String) -> String? {
         let path = URL(fileURLWithPath: path).standardizedFileURL.path
-        return settings.roots
-            .filter { path.hasPrefix($0 + "/") }
-            .max { $0.count < $1.count }
+        return settings.root(forGitFile: path)
     }
 
     private func shouldReport(path: String) -> Bool {
@@ -451,7 +485,7 @@ public actor GitSyncRecoveryService {
             settings: settings,
             records: Array(sorted.prefix(100)),
             activePaths: active.values.map(\.path).sorted(),
-            isWatching: task != nil && journalUsable && settings.isEnabled && !settings.roots.isEmpty,
+            isWatching: task != nil && journalUsable && settings.isEnabled && settings.hasFolders,
             lastError: lastError
         )
     }
@@ -465,7 +499,7 @@ public actor GitSyncRecoveryService {
     func tickForTesting() async { await tick() }
     func recoverForTesting() async { await recoverInterruptedRecords() }
 
-    private static func authorizedRoot(_ url: URL) throws -> String {
+    static func authorizedRoot(_ url: URL) throws -> String {
         guard url.isFileURL else { throw GitSyncRecoveryError.unsafePath(url.path) }
         let original = url.standardizedFileURL
         var info = stat()

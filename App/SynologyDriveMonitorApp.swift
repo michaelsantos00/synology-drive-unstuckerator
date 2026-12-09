@@ -16,7 +16,7 @@ public struct SynologyDriveMonitorApp: App {
         var callbacks = session?.callbacks() ?? MonitorCallbacks()
         callbacks.exportDiagnostic = FolderPicking.exportDiagnostic
         let model = AppModel(pickFolder: FolderPicking.pickFolder, folderRejection: FolderPicking.rejection,
-                             pickGitFolder: FolderPicking.pickGitRecoveryFolder, callbacks: callbacks)
+                             pickGitFolders: FolderPicking.pickGitRecoveryFolders, callbacks: callbacks)
         if case .failure(let error) = initialization { model.lastErrorText = "Local recovery storage could not be opened: \(error.localizedDescription)" }
         AppDelegate.onReopen = { [weak model] in model?.handleReopen() }
         AppDelegate.onTerminate = { [session] in await session?.shutdown() }

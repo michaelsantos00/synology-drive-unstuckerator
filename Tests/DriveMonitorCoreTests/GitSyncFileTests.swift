@@ -560,6 +560,16 @@ private struct GitFixture {
 }
 
 @Suite struct GitSyncRecoveryJournalTests {
+    @Test func settingsFromVersion12KeepRecursiveCoverage() throws {
+        let json = Data(#"{"isEnabled":true,"roots":["/Code"]}"#.utf8)
+        let settings = try JSONDecoder().decode(GitSyncRecoverySettings.self, from: json)
+        #expect(settings.isEnabled)
+        #expect(settings.repositories.isEmpty)
+        #expect(settings.coversRepository("/Code"))
+        #expect(settings.coversRepository("/Code/projects/future"))
+        #expect(!settings.coversRepository("/Code-copy/project"))
+    }
+
     @Test func keepsSettingsAndRecordsOutsideTheRepairJournalFolder() throws {
         let fixture = try GitFixture()
         defer { fixture.cleanup() }
@@ -579,6 +589,123 @@ private struct GitFixture {
 }
 
 @Suite struct GitSyncRecoveryServiceTests {
+    @Test func folderBatchIsOrderIndependentAndPreservesEarlierSelections() async throws {
+        let fixture = try GitFixture()
+        defer { fixture.cleanup() }
+        let journal = try GitSyncRecoveryJournal(root: fixture.root.appendingPathComponent("Settings"))
+        let service = GitSyncRecoveryService(journal: journal)
+        let code = fixture.root.appendingPathComponent("Code")
+        let nested = code.appendingPathComponent("Nested")
+        let sibling = fixture.root.appendingPathComponent("Code-archive")
+        for url in [nested, sibling] {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        let batch = try await service.addFolders([nested, sibling, code, nested])
+        #expect(batch.added == [code.path, sibling.path].sorted())
+        #expect(batch.covered == [nested.path: code.path])
+        #expect(try journal.loadSettings().roots == batch.added)
+        let repeated = try await service.addFolders([code, nested])
+        #expect(repeated.added.isEmpty)
+        #expect(repeated.covered == [code.path: code.path, nested.path: code.path])
+        try await service.addRoot(fixture.root)
+        try await service.removeRoot(fixture.root.path)
+        #expect(try journal.loadSettings().roots == batch.added)
+    }
+
+    @Test func invalidSelectionLeavesWholeBatchUnsaved() async throws {
+        let fixture = try GitFixture()
+        defer { fixture.cleanup() }
+        let journal = try GitSyncRecoveryJournal(root: fixture.root.appendingPathComponent("Settings"))
+        let service = GitSyncRecoveryService(journal: journal)
+        let repo = fixture.root.appendingPathComponent("A")
+        try fixture.git(["init", "-q", repo.path])
+        let plain = fixture.root.appendingPathComponent("Z")
+        try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
+        let missing = plain.appendingPathComponent("missing")
+        await #expect(throws: (any Error).self) {
+            _ = try await service.addFolders([repo, missing])
+        }
+        await #expect(throws: (any Error).self) {
+            _ = try await service.addFolders([repo, plain], repositoriesOnly: true)
+        }
+        #expect(try journal.loadSettings() == .disabled)
+        #expect(await service.snapshot().settings == .disabled)
+    }
+
+    @Test func selectingARepositoryKeepsNestedRepositoriesIndependent() async throws {
+        let fixture = try GitFixture()
+        defer { fixture.cleanup() }
+        let journal = try GitSyncRecoveryJournal(root: fixture.root.appendingPathComponent("Settings"))
+        let service = GitSyncRecoveryService(journal: journal)
+        let outer = fixture.root.appendingPathComponent("Outer")
+        let inner = outer.appendingPathComponent("Nested")
+        try fixture.git(["init", "-q", outer.path])
+        _ = try await service.addFolders([outer], repositoriesOnly: true)
+        try fixture.git(["init", "-q", inner.path])
+        var settings = try journal.loadSettings()
+        #expect(settings.roots.isEmpty)
+        #expect(settings.coversRepository(outer.path))
+        #expect(!settings.coversRepository(inner.path))
+        #expect(try await service.addFolders([outer], repositoriesOnly: true).covered == [outer.path: outer.path])
+        _ = try await service.addFolders([inner], repositoriesOnly: true)
+        try await service.removeRepository(outer.path)
+        settings = await GitSyncRecoveryService(journal: journal).snapshot().settings
+        #expect(settings.repositories == [inner.path])
+        #expect(!settings.coversRepository(outer.path))
+    }
+
+    @Test func failedBatchSaveCanBeRetriedWithoutPartialCoverage() async throws {
+        let fixture = try GitFixture()
+        defer { fixture.cleanup() }
+        let journal = try GitSyncRecoveryJournal(root: fixture.root.appendingPathComponent("Settings"))
+        let service = GitSyncRecoveryService(journal: journal)
+        let directories = ["Apps", "Sites"].map { fixture.root.appendingPathComponent($0) }
+        for url in directories {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        let settingsFile = journal.root.appendingPathComponent("Settings.json")
+        try FileManager.default.createDirectory(at: settingsFile, withIntermediateDirectories: false)
+        await #expect(throws: (any Error).self) { _ = try await service.addFolders(directories) }
+        #expect(await service.snapshot().settings == .disabled)
+        try FileManager.default.removeItem(at: settingsFile)
+        let retried = try await service.addFolders(directories)
+        #expect(retried.added == directories.map(\.path))
+        #expect(try journal.loadSettings().roots == retried.added)
+    }
+
+    @Test func exactSelectionRepairsOnlyItsOwnStoreAndRemovalRestoresTheFile() async throws {
+        let fixture = try GitFixture()
+        defer { fixture.cleanup() }
+        let (service, _, log) = try makeService(fixture: fixture, clock: Clock())
+        try await service.removeRoot(fixture.root.path)
+        try fixture.git(["init", "-q"])
+        let object = try fixture.writeObject(raw: Data("blob 5\0hello".utf8))
+        let relative = String(object.path.dropFirst(fixture.root.path.count))
+        let nested = fixture.root.appendingPathComponent("Nested")
+        try fixture.git(["init", "-q", nested.path])
+        let nestedObject = URL(fileURLWithPath: nested.path + relative)
+        try FileManager.default.createDirectory(at: nestedObject.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: object, to: nestedObject)
+        _ = try await service.addFolders([fixture.root], repositoriesOnly: true)
+        await service.tickForTesting()
+        for _ in 0..<2 {
+            try append(event("PullEvent", "/Nested" + relative), to: log)
+            try append(errorLine(path: nestedObject.path), to: log)
+        }
+        await service.tickForTesting()
+        #expect(fixture.mode(nestedObject) == 0o444)
+        #expect(await service.snapshot().records.isEmpty)
+        for _ in 0..<2 {
+            try append(event("PullEvent", relative), to: log)
+            try append(errorLine(path: object.path), to: log)
+        }
+        await service.tickForTesting()
+        #expect(fixture.mode(object) == 0o644)
+        try await service.removeRepository(fixture.root.path)
+        #expect(fixture.mode(object) == 0o444)
+        #expect(await service.snapshot().activePaths.isEmpty)
+    }
+
     private func makeService(fixture: GitFixture, clock: Clock, timeout: TimeInterval = 120)
         throws -> (GitSyncRecoveryService, GitSyncRecoveryJournal, URL) {
         let log = fixture.root.appendingPathComponent("daemon.log")

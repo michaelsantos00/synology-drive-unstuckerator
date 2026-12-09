@@ -43,7 +43,9 @@ public struct MonitorCallbacks {
     public var loadGitRecovery: (() async -> GitSyncRecoverySnapshot)?
     public var setGitRecoveryEnabled: ((Bool) async throws -> GitSyncRecoverySnapshot)?
     public var addGitRecoveryRoot: ((URL) async throws -> GitSyncRecoverySnapshot)?
+    public var addGitRecoveryFolders: (([URL], Bool) async throws -> (GitSyncRecoverySnapshot, GitFolderAddition))?
     public var removeGitRecoveryRoot: ((String) async throws -> GitSyncRecoverySnapshot)?
+    public var removeGitRecoveryRepository: ((String) async throws -> GitSyncRecoverySnapshot)?
     public init() {}
 }
 
@@ -128,9 +130,12 @@ public final class AppModel {
     public private(set) var isRestoring = true
     public private(set) var gitRecovery = GitSyncRecoverySnapshot()
     public private(set) var savingGitRecovery = false
+    public private(set) var gitFolderAddition: GitFolderAddition?
+    @ObservationIgnored private var gitRecoveryRevision = 0
+    @ObservationIgnored private var gitSaveError: String?
 
     @ObservationIgnored private let pickFolder: () -> URL?
-    @ObservationIgnored private let pickGitFolder: () -> URL?
+    @ObservationIgnored private let pickGitFolders: () -> [URL]
     /// Why a folder cannot be watched, checked for every way of adding one (panel, drag and drop, setup).
     @ObservationIgnored private let folderRejection: (URL) -> String?
     @ObservationIgnored private let callbacks: MonitorCallbacks
@@ -146,10 +151,11 @@ public final class AppModel {
 
     public init(pickFolder: @escaping () -> URL? = { nil }, folderRejection: @escaping (URL) -> String? = { _ in nil },
                 pickGitFolder: @escaping () -> URL? = { nil },
+                pickGitFolders: (() -> [URL])? = nil,
                 callbacks: MonitorCallbacks = MonitorCallbacks()) {
         self.pickFolder = pickFolder
         self.folderRejection = folderRejection
-        self.pickGitFolder = pickGitFolder
+        self.pickGitFolders = pickGitFolders ?? { pickGitFolder().map { [$0] } ?? [] }
         self.callbacks = callbacks
         automaticRevoked = callbacks.loadAutomaticRevocation?() ?? false
         refreshLaunchAtLoginStatus()
@@ -564,11 +570,15 @@ public final class AppModel {
     }
 
     public func refreshGitRecovery() async {
-        guard let load = callbacks.loadGitRecovery else { return }
-        applyGitRecovery(await load())
+        guard !savingGitRecovery, let load = callbacks.loadGitRecovery else { return }
+        let revision = gitRecoveryRevision
+        let snapshot = await load()
+        guard revision == gitRecoveryRevision else { return }
+        applyGitRecovery(snapshot)
     }
 
     public func applyGitRecovery(_ snapshot: GitSyncRecoverySnapshot) {
+        gitRecoveryRevision += 1
         let previousError = gitRecovery.lastError
         gitRecovery = snapshot
         if let error = snapshot.lastError {
@@ -586,9 +596,11 @@ public final class AppModel {
     }
 
     public func chooseGitRecoveryFolder() {
-        guard let url = pickGitFolder() else { return }
-        addGitRecoveryRoot(url)
+        guard !savingGitRecovery else { return }
+        addGitRecoveryFolders(pickGitFolders())
     }
+
+    func dismissGitFolderAddition() { gitFolderAddition = nil }
 
     public func setGitRecoveryEnabled(_ enabled: Bool) {
         guard let run = callbacks.setGitRecoveryEnabled else { return }
@@ -596,8 +608,25 @@ public final class AppModel {
     }
 
     public func addGitRecoveryRoot(_ url: URL) {
-        guard let run = callbacks.addGitRecoveryRoot else { return }
-        runGitRecovery { try await run(url) }
+        addGitRecoveryFolders([url])
+    }
+
+    @discardableResult
+    public func addGitRecoveryFolders(_ urls: [URL], repositoriesOnly: Bool = false,
+                                      completion: @escaping (Result<Void, Error>) -> Void = { _ in }) -> Bool {
+        guard !urls.isEmpty, !savingGitRecovery else { return false }
+        runGitRecovery(completion: completion) {
+            if let add = self.callbacks.addGitRecoveryFolders {
+                let (snapshot, addition) = try await add(urls, repositoriesOnly)
+                self.gitFolderAddition = addition
+                return snapshot
+            }
+            if !repositoriesOnly, urls.count == 1, let add = self.callbacks.addGitRecoveryRoot {
+                return try await add(urls[0])
+            }
+            throw MonitoringError.blocked(reason: "Git recovery storage is unavailable.")
+        }
+        return true
     }
 
     public func removeGitRecoveryRoot(_ path: String) {
@@ -605,13 +634,31 @@ public final class AppModel {
         runGitRecovery { try await run(path) }
     }
 
-    private func runGitRecovery(_ operation: @escaping () async throws -> GitSyncRecoverySnapshot) {
+    public func removeGitRecoveryRepository(_ path: String) {
+        guard let run = callbacks.removeGitRecoveryRepository else { return }
+        runGitRecovery { try await run(path) }
+    }
+
+    private func runGitRecovery(completion: @escaping (Result<Void, Error>) -> Void = { _ in },
+                                _ operation: @escaping () async throws -> GitSyncRecoverySnapshot) {
         guard !savingGitRecovery else { return }
+        gitRecoveryRevision += 1
+        gitFolderAddition = nil
+        if let gitSaveError, lastErrorText == gitSaveError { lastErrorText = nil }
+        gitSaveError = nil
         savingGitRecovery = true
         Task {
-            defer { savingGitRecovery = false }
-            do { applyGitRecovery(try await operation()) }
-            catch { lastErrorText = error.localizedDescription }
+            let outcome: Result<Void, Error>
+            do {
+                applyGitRecovery(try await operation())
+                outcome = .success(())
+            } catch {
+                gitSaveError = error.localizedDescription
+                lastErrorText = gitSaveError
+                outcome = .failure(error)
+            }
+            savingGitRecovery = false
+            completion(outcome)
         }
     }
 
