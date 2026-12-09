@@ -22,6 +22,22 @@ public enum FolderPicking {
         return result == .OK ? panel.url : nil
     }
 
+    /// Git recovery has its own scope. Classic Synology Drive sync folders may live outside
+    /// `~/Library/CloudStorage`, so this picker intentionally has no CloudStorage validator.
+    public static func pickGitRecoveryFolder() -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a Folder Containing Git Repositories"
+        panel.message = "Choose a Code folder or an individual repository. Only validated read-only Git object and pack files can be repaired."
+        panel.prompt = "Add Git Folder"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.directoryURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+        NSApp?.activate()
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
     public static func exportDiagnostic(_ text: String) throws {
         let panel = NSSavePanel()
         panel.title = "Export Diagnostic"

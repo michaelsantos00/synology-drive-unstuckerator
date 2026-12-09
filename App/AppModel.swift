@@ -40,6 +40,10 @@ public struct MonitorCallbacks {
     /// Checks one file now, whatever its age, and returns the decision and that path's rows.
     public var checkFile: ((String) async throws -> (MonitoringDecision, [FindingSnapshot]))?
     public var closeStoppedRepair: ((UUID) async throws -> Void)?
+    public var loadGitRecovery: (() async -> GitSyncRecoverySnapshot)?
+    public var setGitRecoveryEnabled: ((Bool) async throws -> GitSyncRecoverySnapshot)?
+    public var addGitRecoveryRoot: ((URL) async throws -> GitSyncRecoverySnapshot)?
+    public var removeGitRecoveryRoot: ((String) async throws -> GitSyncRecoverySnapshot)?
     public init() {}
 }
 
@@ -122,8 +126,11 @@ public final class AppModel {
     public private(set) var availableDiskBytes: Int64?
     public private(set) var acknowledgingBaseline = false
     public private(set) var isRestoring = true
+    public private(set) var gitRecovery = GitSyncRecoverySnapshot()
+    public private(set) var savingGitRecovery = false
 
     @ObservationIgnored private let pickFolder: () -> URL?
+    @ObservationIgnored private let pickGitFolder: () -> URL?
     /// Why a folder cannot be watched, checked for every way of adding one (panel, drag and drop, setup).
     @ObservationIgnored private let folderRejection: (URL) -> String?
     @ObservationIgnored private let callbacks: MonitorCallbacks
@@ -138,9 +145,11 @@ public final class AppModel {
     }
 
     public init(pickFolder: @escaping () -> URL? = { nil }, folderRejection: @escaping (URL) -> String? = { _ in nil },
+                pickGitFolder: @escaping () -> URL? = { nil },
                 callbacks: MonitorCallbacks = MonitorCallbacks()) {
         self.pickFolder = pickFolder
         self.folderRejection = folderRejection
+        self.pickGitFolder = pickGitFolder
         self.callbacks = callbacks
         automaticRevoked = callbacks.loadAutomaticRevocation?() ?? false
         refreshLaunchAtLoginStatus()
@@ -403,6 +412,7 @@ public final class AppModel {
             if needsRootConfirmation { present(.welcome) }
         }
         if callbacks.scan != nil { freshScanRequiredSince = Date() }
+        await refreshGitRecovery()
         guard let loadRoots = callbacks.loadRoots else {
             needsRootConfirmation = watchedRoots.isEmpty
             return
@@ -551,6 +561,58 @@ public final class AppModel {
             ignorePatterns: ["*_segment_*", "*__requeued-*", "* conflicted copy*", "*(conflict*"],
             minimumStableAge: 300, automaticRequeueEnabled: false)
         applyConfiguration(watchedRoots + [root], selecting: root.id)
+    }
+
+    public func refreshGitRecovery() async {
+        guard let load = callbacks.loadGitRecovery else { return }
+        applyGitRecovery(await load())
+    }
+
+    public func applyGitRecovery(_ snapshot: GitSyncRecoverySnapshot) {
+        let previousError = gitRecovery.lastError
+        gitRecovery = snapshot
+        if let error = snapshot.lastError {
+            if error != previousError { lastErrorText = error }
+        } else if let previousError, lastErrorText == previousError {
+            lastErrorText = nil
+        }
+    }
+
+    public func applyGitRecoveryActivity(_ event: ActivityEvent) {
+        applyEventUpdate([event])
+        guard desktopNotificationsEnabled else { return }
+        let title = event.kind == .recovery ? "Git sync recovered" : "Git sync needs attention"
+        FindingNotifier.notify(title: title, body: event.summary, findingID: nil)
+    }
+
+    public func chooseGitRecoveryFolder() {
+        guard let url = pickGitFolder() else { return }
+        addGitRecoveryRoot(url)
+    }
+
+    public func setGitRecoveryEnabled(_ enabled: Bool) {
+        guard let run = callbacks.setGitRecoveryEnabled else { return }
+        runGitRecovery { try await run(enabled) }
+    }
+
+    public func addGitRecoveryRoot(_ url: URL) {
+        guard let run = callbacks.addGitRecoveryRoot else { return }
+        runGitRecovery { try await run(url) }
+    }
+
+    public func removeGitRecoveryRoot(_ path: String) {
+        guard let run = callbacks.removeGitRecoveryRoot else { return }
+        runGitRecovery { try await run(path) }
+    }
+
+    private func runGitRecovery(_ operation: @escaping () async throws -> GitSyncRecoverySnapshot) {
+        guard !savingGitRecovery else { return }
+        savingGitRecovery = true
+        Task {
+            defer { savingGitRecovery = false }
+            do { applyGitRecovery(try await operation()) }
+            catch { lastErrorText = error.localizedDescription }
+        }
     }
 
     public func removeRoot(_ id: UUID) {

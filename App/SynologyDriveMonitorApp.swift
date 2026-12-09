@@ -15,11 +15,13 @@ public struct SynologyDriveMonitorApp: App {
         self.session = session
         var callbacks = session?.callbacks() ?? MonitorCallbacks()
         callbacks.exportDiagnostic = FolderPicking.exportDiagnostic
-        let model = AppModel(pickFolder: FolderPicking.pickFolder, folderRejection: FolderPicking.rejection, callbacks: callbacks)
+        let model = AppModel(pickFolder: FolderPicking.pickFolder, folderRejection: FolderPicking.rejection,
+                             pickGitFolder: FolderPicking.pickGitRecoveryFolder, callbacks: callbacks)
         if case .failure(let error) = initialization { model.lastErrorText = "Local recovery storage could not be opened: \(error.localizedDescription)" }
         AppDelegate.onReopen = { [weak model] in model?.handleReopen() }
+        AppDelegate.onTerminate = { [session] in await session?.shutdown() }
         FindingNotifier.install { [weak model] findingID in
-            model?.showActivity(selecting: findingID, filter: findingID == nil ? .needsAttention : nil)
+            model?.showActivity(selecting: findingID, filter: findingID == nil ? .all : nil)
         }
         Task { @MainActor in
             await session?.attach(model)
@@ -87,10 +89,21 @@ struct MenuBarLabel: View {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static var onReopen: () -> Void = {}
+    static var onTerminate: () async -> Void = {}
 
     /// Opening the app from Finder or Spotlight while it runs shows a window instead of nothing.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         Self.onReopen()
         return false
+    }
+
+    /// A Git permission grant is only temporary. Give the app a chance to put the original mode
+    /// back before the process exits; launch-time recovery is the fallback if it cannot.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Task { @MainActor in
+            await Self.onTerminate()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }
