@@ -93,6 +93,14 @@ public final class MonitorSession {
                 try await gitRecovery.addRoot(url)
                 return await gitRecovery.snapshot()
             }
+            callbacks.addGitRecoveryFolders = { urls, repositoriesOnly in
+                let addition = try await gitRecovery.addFolders(urls, repositoriesOnly: repositoriesOnly)
+                return (await gitRecovery.snapshot(), addition)
+            }
+            callbacks.removeGitRecoveryRepository = { path in
+                try await gitRecovery.removeRepository(path)
+                return await gitRecovery.snapshot()
+            }
             callbacks.removeGitRecoveryRoot = { path in
                 try await gitRecovery.removeRoot(path)
                 return await gitRecovery.snapshot()
@@ -102,7 +110,9 @@ public final class MonitorSession {
             callbacks.loadGitRecovery = { GitSyncRecoverySnapshot(lastError: reason) }
             callbacks.setGitRecoveryEnabled = { _ in throw MonitoringError.blocked(reason: reason) }
             callbacks.addGitRecoveryRoot = { _ in throw MonitoringError.blocked(reason: reason) }
+            callbacks.addGitRecoveryFolders = { _, _ in throw MonitoringError.blocked(reason: reason) }
             callbacks.removeGitRecoveryRoot = { _ in throw MonitoringError.blocked(reason: reason) }
+            callbacks.removeGitRecoveryRepository = { _ in throw MonitoringError.blocked(reason: reason) }
         }
         callbacks.loadUnavailableRoots = { [engine] in await engine.unavailableRootIDs }
         callbacks.startPaused = { [engine] roots, paused in try await engine.start(roots: roots, paused: paused, persist: false, allowUnavailable: true) }

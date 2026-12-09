@@ -40,6 +40,7 @@ These rules are part of the product. They are not suggestions.
 ## Git permission recovery
 
 - Git recovery is a separate, opt-in scope. It does not weaken the normal watched-root rule, discover hidden `.git` files for media monitoring, or allow a repository to become a watched upload-repair root.
+- Adding a folder grants recursive coverage. Finding repositories is a read-only scan. Confirming a discovery selection grants recovery for each selected repository’s own object store. A nested clone requires its own selection unless a recursive folder covers it. Earlier folder settings keep their recursive coverage on upgrade.
 - A log line is not authorization. The path must be under a Git folder the user added, have the exact loose-object or `pack-<hash>.(pack|idx|rev|mtimes)` shape, resolve without symbolic links, and name a regular file owned by the current user.
 - Only a mode-`0444` file is eligible. The app verifies its Git structure and checksum, writes a durable recovery record, rechecks identity, and then uses `fchmod` to add only owner write (`0444` → `0644`). It never writes the file's bytes, renames it, or creates a sibling.
 - Loose objects are inflated and checked against their object ID. Pack and index files are checked against their format and checksums. A verification failure makes no permission change.

@@ -13,6 +13,8 @@ public struct MonitorSettingsView: View {
     @State private var pendingAdd = false
     @State private var pendingDrop: URL?
     @State private var confirmRemoval = false
+    @State private var gitSearch: GitRepositorySearch?
+    @State private var targetingGitFolders = false
 
     // The requested section seeds a newly opened Settings view.
     public init(model: AppModel, section: MonitorSettingsSection = .general) {
@@ -325,31 +327,52 @@ public struct MonitorSettingsView: View {
                     Text("Repair Git permission loops")
                     Text("When Synology repeatedly cannot replace a read-only Git object or pack, verify the file, temporarily allow owner writes, wait for Synology to finish, then restore its original permissions.")
                 }
-                if model.gitRecovery.settings.isEnabled && model.gitRecovery.settings.roots.isEmpty {
-                    Label("Add a folder before Git recovery can start.", systemImage: "exclamationmark.triangle.fill")
+                if model.gitRecovery.settings.isEnabled && !model.gitRecovery.settings.hasFolders {
+                    Label("Add a folder or repository to start Git recovery.", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                 }
             }
             Section("Git Folders") {
-                if model.gitRecovery.settings.roots.isEmpty {
-                    Text("Add a Code folder or an individual repository. These folders can be outside ~/Library/CloudStorage, such as /Volumes/1TB/Code.")
+                VStack(alignment: .leading, spacing: 5) {
+                    Button("Add Folders…") { model.chooseGitRecoveryFolder() }
+                    Text("Select folders or drop them here from Finder. Each folder includes its current and future repositories.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard section == .gitRecovery, gitSearch == nil, !busy, urls.allSatisfy(\.isFileURL) else { return false }
+                    return model.addGitRecoveryFolders(urls)
+                } isTargeted: { targetingGitFolders = $0 }
+                .overlay {
+                    if targetingGitFolders && !busy && !model.savingGitRecovery {
+                        RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [7, 4]))
+                            .allowsHitTesting(false)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Button("Find Repositories…") {
+                        if let folder = FolderPicking.pickGitSearchFolder() { gitSearch = GitRepositorySearch(folder: folder) }
+                    }
+                    Text("Search a folder and choose individual repositories.")
                         .foregroundStyle(.secondary)
-                } else {
+                }
+            }
+            if !model.gitRecovery.settings.roots.isEmpty {
+                Section("Folders Including Current and Future Repositories") {
                     ForEach(model.gitRecovery.settings.roots, id: \.self) { root in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(URL(fileURLWithPath: root).lastPathComponent).fontWeight(.medium)
-                                Text(model.pathText(root)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    .help(model.pathText(root))
-                            }
-                            Spacer()
-                            Button("Remove") { model.removeGitRecoveryRoot(root) }
-                                .disabled(model.savingGitRecovery)
+                        gitLocation(root) { model.removeGitRecoveryRoot(root) }
+                    }
+                }
+            }
+            if !model.gitRecovery.settings.repositories.isEmpty {
+                Section("Individual Repositories") {
+                    ForEach(model.gitRecovery.settings.repositories, id: \.self) { repository in
+                        gitLocation(repository, coveringFolder: model.gitRecovery.settings.coveringFolder(for: repository)) {
+                            model.removeGitRecoveryRepository(repository)
                         }
                     }
                 }
-                Button("Add Git Folder…") { model.chooseGitRecoveryFolder() }
-                    .disabled(model.savingGitRecovery)
             }
             Section("Status") {
                 LabeledContent("Watching") {
@@ -378,8 +401,41 @@ public struct MonitorSettingsView: View {
         }
         .formStyle(.grouped)
         .disabled(busy || model.savingGitRecovery)
-        .safeAreaInset(edge: .bottom, spacing: 0) { errorBanner }
-        .frame(width: 680, height: 580)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                if let addition = model.gitFolderAddition {
+                    GitFolderAdditionView(addition: addition, model: model)
+                        .padding(10).frame(maxWidth: .infinity, alignment: .leading).background(.bar)
+                }
+                errorBanner
+            }
+        }
+        .frame(width: 680, height: 640)
+        .onAppear { model.dismissGitFolderAddition() }
+        .sheet(item: $gitSearch) { search in
+            GitRepositoryChooser(search: search, model: model) {
+                if gitSearch?.id == search.id { gitSearch = nil }
+            }
+        }
+    }
+
+    private func gitLocation(_ path: String, coveringFolder: String? = nil, remove: @escaping () -> Void) -> some View {
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        return HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: name).fontWeight(.medium)
+                if model.showRawPaths {
+                    Text(verbatim: path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .help(path)
+                }
+                if let coveringFolder {
+                    Text("Also covered by \(URL(fileURLWithPath: coveringFolder).lastPathComponent)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Button("Remove", action: remove).accessibilityLabel("Remove \(name)")
+        }
     }
 
     // MARK: Diagnostics
