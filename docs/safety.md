@@ -37,6 +37,18 @@ These rules are part of the product. They are not suggestions.
 - Known non-files (including folders and named pipes), empty files, hidden trees, and package contents are exclusions, not unreadable-file alerts. Event checks enforce the same exclusions as discovery and never follow symbolic links to update a target's finding. Existing unresolved observations for confirmed ineligible paths become history once, preserving decisions and repair evidence. Unknown or unreadable metadata and incompatible provider output still block verification.
 - Dump output from `fileproviderctl dump` is aggregate and obfuscated. It must not choose a file to repair.
 
+## Git permission recovery
+
+- Git recovery is a separate, opt-in scope. It does not weaken the normal watched-root rule, discover hidden `.git` files for media monitoring, or allow a repository to become a watched upload-repair root.
+- A log line is not authorization. The path must be under a Git folder the user added, have the exact loose-object or `pack-<hash>.(pack|idx|rev|mtimes)` shape, resolve without symbolic links, and name a regular file owned by the current user.
+- Only a mode-`0444` file is eligible. The app verifies its Git structure and checksum, writes a durable recovery record, rechecks identity, and then uses `fchmod` to add only owner write (`0444` → `0644`). It never writes the file's bytes, renames it, or creates a sibling.
+- Loose objects are inflated and checked against their object ID. Pack and index files are checked against their format and checksums. A verification failure makes no permission change.
+- Only one Git permission change is active at a time. Two recent failures for the same download are required. Event timestamps determine their age, including when the app rereads a log after launch.
+- Completion must match the Synology session, path, and server event ID when available. For older logs, the app pairs a worker’s success with its reported session and download path. Missing success never counts as success. Timeout, failure, disabling the feature, removing the folder, and normal app quit all attempt restoration. The app never overwrites a mode that changed independently.
+- Restoration checks the journaled file identity. If a confirmed download replaced the file, its Git contents must verify before its permissions are restored. When an external folder is offline, the app retains the record and retries restoration when the folder returns.
+- A durable record is written before every `chmod`. Launch-time recovery restores any record left pending, including after a crash. If a post-change record cannot be saved, the app restores immediately.
+- Git recovery never uses `sudo`, `chown`, ACL removal, immutable-flag changes, shell commands, Git subprocesses, Synology database edits, or signals to Synology processes. It runs only while the app is running; there is no privileged helper.
+
 ## Processes and commands
 
 - The only File Provider command the app may run is `/usr/bin/fileproviderctl` with the arguments `evaluate` and one path. Arguments are passed as an array. Paths are never interpolated into a shell string.

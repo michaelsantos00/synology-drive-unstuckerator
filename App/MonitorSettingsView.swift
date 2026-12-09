@@ -2,7 +2,7 @@ import AppKit
 import DriveMonitorCore
 import SwiftUI
 
-public enum MonitorSettingsSection: Hashable { case general, folders, diagnostics }
+public enum MonitorSettingsSection: Hashable { case general, folders, gitRecovery, diagnostics }
 
 public struct MonitorSettingsView: View {
     @Bindable var model: AppModel
@@ -29,6 +29,7 @@ public struct MonitorSettingsView: View {
         TabView(selection: $section) {
             general.tabItem { Label("General", systemImage: "gearshape") }.tag(MonitorSettingsSection.general)
             folders.tabItem { Label("Folders", systemImage: "folder") }.tag(MonitorSettingsSection.folders)
+            gitRecovery.tabItem { Label("Git Sync", systemImage: "arrow.triangle.2.circlepath") }.tag(MonitorSettingsSection.gitRecovery)
             diagnostics.tabItem { Label("Diagnostics", systemImage: "stethoscope") }.tag(MonitorSettingsSection.diagnostics)
         }
         .task { await model.refreshNotificationStatus() }
@@ -310,6 +311,75 @@ public struct MonitorSettingsView: View {
 
     static func durationText(_ seconds: Double) -> String {
         Duration.seconds(seconds).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
+    }
+
+    // MARK: Git Sync
+
+    private var gitRecovery: some View {
+        Form {
+            Section("Git Permission Recovery") {
+                Toggle(isOn: Binding(
+                    get: { model.gitRecovery.settings.isEnabled },
+                    set: { model.setGitRecoveryEnabled($0) }
+                )) {
+                    Text("Repair Git permission loops")
+                    Text("When Synology repeatedly cannot replace a read-only Git object or pack, verify the file, temporarily allow owner writes, wait for Synology to finish, then restore its original permissions.")
+                }
+                if model.gitRecovery.settings.isEnabled && model.gitRecovery.settings.roots.isEmpty {
+                    Label("Add a folder before Git recovery can start.", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
+            }
+            Section("Git Folders") {
+                if model.gitRecovery.settings.roots.isEmpty {
+                    Text("Add a Code folder or an individual repository. These folders can be outside ~/Library/CloudStorage, such as /Volumes/1TB/Code.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.gitRecovery.settings.roots, id: \.self) { root in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(URL(fileURLWithPath: root).lastPathComponent).fontWeight(.medium)
+                                Text(model.pathText(root)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    .help(model.pathText(root))
+                            }
+                            Spacer()
+                            Button("Remove") { model.removeGitRecoveryRoot(root) }
+                                .disabled(model.savingGitRecovery)
+                        }
+                    }
+                }
+                Button("Add Git Folder…") { model.chooseGitRecoveryFolder() }
+                    .disabled(model.savingGitRecovery)
+            }
+            Section("Status") {
+                LabeledContent("Watching") {
+                    Text(model.gitRecovery.isWatching ? "On" : "Off")
+                        .foregroundStyle(model.gitRecovery.isWatching ? .primary : .secondary)
+                }
+                LabeledContent("Recovered files") {
+                    Text(model.gitRecovery.restoredCount, format: .number)
+                        .monospacedDigit()
+                }
+                if !model.gitRecovery.activePaths.isEmpty {
+                    LabeledContent("Waiting for Synology") {
+                        Text("\(model.gitRecovery.activePaths.count) file(s), temporarily writable")
+                    }
+                }
+                if let error = model.gitRecovery.lastError {
+                    Text(model.diagnosticText(error))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Section {
+                Text("Git recovery only changes permissions on validated files under .git/objects and .git/objects/pack. It never writes their contents, creates replacement files, or follows symbolic links. The app must be running to catch a retry loop; General → Open at Login keeps it available.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .formStyle(.grouped)
+        .disabled(busy || model.savingGitRecovery)
+        .safeAreaInset(edge: .bottom, spacing: 0) { errorBanner }
+        .frame(width: 680, height: 580)
     }
 
     // MARK: Diagnostics

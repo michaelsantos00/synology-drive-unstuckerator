@@ -20,6 +20,7 @@ Synology Drive Unstuckerator:
 4. Waits until Synology reports that sibling uploaded and the upload error is gone. Fix checks quickly for about a minute; a longer upload keeps being checked in the background (every minute at first, backing off to every 10 minutes), so other files can be fixed meanwhile.
 5. Revalidates both file versions and their SHA-256 digests before archiving the original and moving the verified sibling to the original name. Local placement and final-name upload acknowledgment are separate stages. The original remains retained until the final filename also reports uploaded. If Synology reports the final filename itself failed to upload, the file returns to **Attention** with **Check Final Name** and **Undo**; no further copy is made. **Check Upload** resumes the recorded sibling; changed files and interrupted filesystem operations go to **Recovery**. If the file is edited, replaced, or removed after placement but before the final name is acknowledged, it goes to **Recovery** too: **Keep Current Original** keeps the current file and resumes monitoring, and the archived original stays retained.
 6. Offers **Undo** for 6 hours after final-name upload acknowledgment, while the replacement remains unchanged. Undo refuses to displace a newer edit. Interrupted operations, legacy archives, and parked recovery copies stay outside automatic expiry; Activity → Retained Files shows them and offers Reveal in Finder and Export Copy. After Undo, the restored original is checked again like any other file.
+7. Has a separate, opt-in **Git Sync** recovery for Synology's `locked/no permission` retry loop on read-only Git objects and pack files. It verifies the exact Git file, temporarily adds owner write (`0444` → `0644`), waits for Synology to confirm the download, then restores `0444`. It never writes the file's contents and does not use the retry-copy/Undo pipeline.
 
 Nothing is removed before Synology reports the replacement uploaded. The original is not overwritten in place.
 
@@ -30,7 +31,7 @@ Monitoring is automatic. **Fix** stays visible while a file is being checked, wi
 ## Requirements
 
 - macOS 15 or later. Native controls adapt to system appearance and accessibility settings.
-- The Synology Drive client, with the folder available as a File Provider volume under `~/Library/CloudStorage`.
+- The Synology Drive client, with the folder available as a File Provider volume under `~/Library/CloudStorage` for upload repair. Git Sync can also protect classic Synology Drive sync folders elsewhere, such as `/Volumes/1TB/Code`.
 - Swift 6.2 or later and a macOS SDK supporting macOS 15 to build from source.
 
 The app is a menu-bar item. It is not sandboxed and it is not distributed through the App Store. It does not phone home.
@@ -90,6 +91,19 @@ Do not signal `fileproviderd`, `cloud-drive-eventd`, or any other Synology proce
 
 Use **Settings → General** for opening at login, notifications, monitoring, auto-fix, and the disk warning threshold (20 GiB or more). macOS may ask you to approve the login item. Clicking a notification opens that file in Activity; each file keeps its latest notification in Notification Center. Use **Diagnostics** for privacy (saved across launches), report export, and a shortcut to the app's data folder.
 
+## Git Sync permission recovery
+
+Synology Drive can repeatedly fail to replace a Git object or pack because Git creates those files read-only (`0444`). This is a classic sync permission loop, not the File Provider `-2005` condition that **Fix** handles.
+
+1. Open **Settings → Git Sync**, turn on **Repair Git permission loops**, and add a folder that contains your repositories. You can add a whole Code folder or one repository. These folders are separate from the upload-monitoring folders and do not have to be under `~/Library/CloudStorage`.
+2. The app watches Synology Drive's active `daemon.log` for repeated `locked/no permission` errors on one exact path. A single error is not enough to act.
+3. Before changing anything, it checks that the path is under an authorized Git folder, has the exact `.git/objects` or `.git/objects/pack` shape, is a user-owned regular file with mode `0444`, and passes a Git integrity check. Loose objects are inflated and checked against their object ID. Pack, index, reverse-index, and multi-pack mtime files are checked against their format and checksums.
+4. The app writes a recovery record, then adds only owner write (`0444` → `0644`). It never writes, moves, renames, or copies the file. One repair runs at a time.
+5. It waits for Synology to confirm the download. On completion it restores `0444`, verifies the Git file, and records the result in Activity. On timeout or failure it restores the original mode and reports the path. A mode changed independently is not overwritten.
+6. If the app quits or crashes between those steps, its next launch restores any still-pending mode from the recovery record. Quitting normally restores active changes before exit. If the drive is offline, restoration resumes when the folder returns.
+
+Git recovery is off by default. It runs while the app is running; enable **Open at Login** in General if you want it to cover unattended syncs. It does not run a launchd helper, use `sudo`, change Synology's databases, or exclude `.git` from sync. Keep using normal Git practice: let Synology finish syncing a repository before working in that same repository on another Mac.
+
 ## Where data lives
 
 All of this is outside the synced folder:
@@ -100,6 +114,7 @@ All of this is outside the synced folder:
 | `~/Library/Application Support/Synology Drive Unstuckerator/Staging` | Copies being prepared for publication |
 | `~/Library/Application Support/Synology Drive Unstuckerator/Undo` | Verified originals with a 6-hour Undo window; unresolved recovery copies retained until reviewed |
 | `~/Library/Application Support/Synology Drive Unstuckerator/Journals` | Durable JSON operation records, plus per-path process locks |
+| `~/Library/Application Support/Synology Drive Unstuckerator/GitRecovery` | Git recovery settings and durable permission-change records |
 
 Activity keeps routine scan entries for 7 days and other entries for 180 days. Operation records and retained files are not affected by that limit.
 
@@ -108,6 +123,7 @@ The first launch under this name moves a folder left behind by an earlier name, 
 ## Safety limits
 
 - The tool only runs `/usr/bin/fileproviderctl evaluate`. It does not run `fileproviderctl repair`.
+- Git Sync does not use a shell or a Git subprocess. Its only mutation is a checked `0444` → `0644` permission grant on an authorized, integrity-checked `.git` object/pack, followed by restoration of `0444`. The record is durable before the change, and launch/quit recovery restores interruptions.
 - Exit code 0 from `evaluate` is not treated as "healthy". The parser requires one complete `fileproviderItems` dictionary and fails closed on output it does not understand.
 - A fix refuses to publish on insufficient free space. When the same-volume clone check passes, the required headroom is the configured reserve (20 GiB by default, floored at 1 GiB), because a clone does not need a second full copy of the bytes. Otherwise it requires at least the greater of twice the file size and the file size plus reserve. Cross-volume staging is blocked.
 - The source and the staged copy are both SHA-256 hashed and compared before publication. This is not a checksum of the file on the NAS. A hash mismatch or a failed move stops the attempt and leaves the staged file in place for inspection, listed under **Retained Files** until **Keep Current Original** (or **Retain Staged Copy and Close…** on that repair's row) moves it into retained storage; a cross-volume stage is blocked before staging begins. Undo removes the record of the archive it restored, so Retained Files lists only copies that still exist.

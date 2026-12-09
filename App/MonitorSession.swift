@@ -6,6 +6,8 @@ import Foundation
 public final class MonitorSession {
     private let repository: FindingRepository
     private let engine: MonitoringEngine
+    private let gitRecovery: GitSyncRecoveryService?
+    private let gitRecoveryError: String?
     private let progress = RepairProgress()
     private let environment: ManualRequeueAction.Environment
     private let verificationTask: Task<Void, Never>
@@ -19,6 +21,15 @@ public final class MonitorSession {
         let operations = try RepairOperationStore(root: support.appendingPathComponent("Journals"))
         let access = RepairAccess(lockRoot: operations.root.appendingPathComponent("Locks"))
         let undoRoot = try UndoArchive.supportRoot()
+        do {
+            let gitJournal = try GitSyncRecoveryJournal(root: support.appendingPathComponent("GitRecovery", isDirectory: true))
+            gitRecovery = GitSyncRecoveryService(journal: gitJournal)
+            gitRecoveryError = nil
+        } catch {
+            // Git recovery is independent. A problem in its folder must not stop upload repair.
+            gitRecovery = nil
+            gitRecoveryError = error.localizedDescription
+        }
         let progress = self.progress
         environment = ManualRequeueAction.Environment(onProgress: { await progress.emit($0) }, operations: operations, access: access,
             stagingRoot: support.appendingPathComponent("Staging"), undoRoot: undoRoot)
@@ -72,6 +83,27 @@ public final class MonitorSession {
     public func callbacks() -> MonitorCallbacks {
         var callbacks = MonitorCallbacks()
         let env = environment
+        if let gitRecovery = self.gitRecovery {
+            callbacks.loadGitRecovery = { await gitRecovery.snapshot() }
+            callbacks.setGitRecoveryEnabled = { enabled in
+                try await gitRecovery.setEnabled(enabled)
+                return await gitRecovery.snapshot()
+            }
+            callbacks.addGitRecoveryRoot = { url in
+                try await gitRecovery.addRoot(url)
+                return await gitRecovery.snapshot()
+            }
+            callbacks.removeGitRecoveryRoot = { path in
+                try await gitRecovery.removeRoot(path)
+                return await gitRecovery.snapshot()
+            }
+        } else {
+            let reason = gitRecoveryError ?? "Git recovery storage is unavailable."
+            callbacks.loadGitRecovery = { GitSyncRecoverySnapshot(lastError: reason) }
+            callbacks.setGitRecoveryEnabled = { _ in throw MonitoringError.blocked(reason: reason) }
+            callbacks.addGitRecoveryRoot = { _ in throw MonitoringError.blocked(reason: reason) }
+            callbacks.removeGitRecoveryRoot = { _ in throw MonitoringError.blocked(reason: reason) }
+        }
         callbacks.loadUnavailableRoots = { [engine] in await engine.unavailableRootIDs }
         callbacks.startPaused = { [engine] roots, paused in try await engine.start(roots: roots, paused: paused, persist: false, allowUnavailable: true) }
         callbacks.saveRoots = { [repository] roots in
@@ -180,6 +212,10 @@ public final class MonitorSession {
         return callbacks
     }
 
+    public func shutdown() async {
+        await gitRecovery?.shutdown()
+    }
+
     deinit { purgeTask.cancel(); verificationTask.cancel(); wakeTask?.cancel() }
 
     /// Installs the engine and progress hooks. Await it before restoring, so early updates are not dropped.
@@ -187,6 +223,18 @@ public final class MonitorSession {
         wakeTask?.cancel()
         let repository = repository
         let engine = engine
+        if let gitRecovery {
+            await gitRecovery.setHandlers(
+                onSnapshot: { [weak model] snapshot in
+                    await MainActor.run { model?.applyGitRecovery(snapshot) }
+                },
+                onActivity: { [repository, weak model] event in
+                    try? await repository.append(event)
+                    await MainActor.run { model?.applyGitRecoveryActivity(event) }
+                }
+            )
+            await gitRecovery.start()
+        }
         wakeTask = Task { @MainActor [weak model] in
             for await _ in NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification).map({ _ in true }) {
                 guard !Task.isCancelled else { return }
