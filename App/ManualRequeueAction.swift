@@ -268,6 +268,36 @@ enum ManualRequeueAction {
         return result
     }
 
+    /// Closes a repair waiting in Recovery once a newer version replaced the original, no copy of the repair is left,
+    /// and Synology reports the newer version uploaded. Changes no files. False when the repair stays open.
+    static func closeSuperseded(operationID: UUID, repository: FindingRepository, environment env: Environment) async throws -> Bool {
+        guard let path = try env.operations.knownRecords().first(where: { $0.id == operationID })?.source.canonicalPath else { return false }
+        return try await env.access.withAccess(to: path) {
+            // Read again under the path lock; a recovery choice may have finished in between.
+            let records = try env.operations.records()
+            guard var record = records.first(where: { $0.id == operationID }), let fallback = record.finding,
+                  let current = SupersededRepair.newerFile(for: record, among: records, undoRoot: env.undoRoot) else { return false }
+            let parsed = FileProviderParser.parse(try await evaluatedOutput(path, runner: env.runner))
+            guard case .item(let item) = parsed, EvaluationClassification.classify(parsed) == .uploaded,
+                  item.documentSize == nil || item.documentSize == current.fileSize,
+                  // Still the same file, and still no copy, after waiting for Synology's answer.
+                  let after = SupersededRepair.newerFile(for: record, among: records, undoRoot: env.undoRoot),
+                  after.sameContentMetadata(as: current) else { return false }
+            record.phase = .ignored
+            record.supersededAt = Date()
+            record.message = "A newer version replaced this file and Synology reports it uploaded. No copy from the repair was left, so the repair was closed. No files were changed."
+            record = enriched(record, fallback: fallback)
+            try env.operations.save(record)
+            let closed = record.finding ?? fallback
+            try await repository.upsert(closed)
+            try await repository.append(ActivityEvent(id: UUID(), timestamp: Date(), kind: .recovery, findingID: closed.id,
+                summary: "\(closed.filename): \(closed.providerState)", details: closed.eligibilityBlockReason,
+                result: closed.disposition.rawValue))
+            await env.onProgress(closed)
+            return true
+        }
+    }
+
     private static func recovery(_ initial: FindingSnapshot, message: String, repository: FindingRepository) async throws -> FindingSnapshot {
         var finding = initial
         finding.disposition = .recoveryRequired

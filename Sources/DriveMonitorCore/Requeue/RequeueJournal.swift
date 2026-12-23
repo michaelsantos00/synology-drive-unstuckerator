@@ -51,6 +51,9 @@ public struct RequeueJournal: Equatable, Codable, Sendable {
     public var finding: FindingSnapshot?
     public var nextFinding: FindingSnapshot?
     public var message: String?
+    /// Set when an `ignored` repair was closed because a newer, uploaded file replaced the original.
+    /// A separate field, not a phase: an earlier build must still be able to read the record.
+    public var supersededAt: Date?
 
     public var requiresRecovery: Bool {
         if phase == .succeeded { return finalPathVerificationRequired == true && finalPathVerifiedAt == nil }
