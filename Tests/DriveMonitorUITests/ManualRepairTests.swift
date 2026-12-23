@@ -463,6 +463,88 @@ import DriveMonitorCore
         #expect(try String(contentsOf: fixture.original, encoding: .utf8) == "original-A")
     }
 
+    /// A repair stopped in Recovery because the original was replaced after its copy was published.
+    private func replacedDuringRepair(_ fixture: Fixture, removesCopy: Bool = true, age: TimeInterval = 60) async throws -> (FindingSnapshot, UUID) {
+        try FileManager.default.createDirectory(at: fixture.environment.undoRoot, withIntermediateDirectories: true)
+        let published = try await ManualRequeueAction.perform(id: fixture.finding.id, repository: fixture.repository, environment: fixture.environment)
+        #expect(published.disposition == .requeueUploading)
+        if removesCopy { try FileManager.default.removeItem(atPath: try #require(published.retryPath)) }
+        try FileManager.default.removeItem(at: fixture.original)
+        try Data("newer-export-B".utf8).write(to: fixture.original)
+        try FileManager.default.setAttributes([.modificationDate: fixture.finding.modificationDate.addingTimeInterval(age)],
+                                              ofItemAtPath: fixture.original.path)
+        let stopped = try await ManualRequeueAction.perform(id: published.id, repository: fixture.repository, environment: fixture.environment)
+        #expect(stopped.disposition == .recoveryRequired)
+        return (stopped, try #require(try fixture.environment.operations.records().first?.id))
+    }
+
+    @Test func aRepairReplacedByANewerUploadedVersionClosesItself() async throws {
+        let fixture = try await Fixture(); defer { fixture.remove() }
+        let (stopped, operationID) = try await replacedDuringRepair(fixture)
+        #expect(stopped.eligibilityBlockReason?.contains("the repair copy is not") == true)
+        await fixture.runner.setFinalName(output: "fileproviderItems = ({ isUploaded = 1; isUploading = 0; documentSize = 14; });")
+        #expect(try await ManualRequeueAction.closeSuperseded(operationID: operationID, repository: fixture.repository, environment: fixture.environment))
+        let closed = try #require(try await fixture.repository.finding(id: stopped.id))
+        #expect(closed.disposition == .resolved && closed.providerState == FindingRequeue.supersededState)
+        #expect(!FindingQueue.attention.includes(closed))
+        // The path is released for monitoring, the file is untouched, and a relaunch does not reopen the repair.
+        #expect(try fixture.environment.operations.pending(path: fixture.original.path) == nil)
+        #expect(try String(contentsOf: fixture.original, encoding: .utf8) == "newer-export-B")
+        try await restoreRepairOperations(fixture.environment, fixture.repository)
+        #expect(try await fixture.repository.finding(id: stopped.id)?.disposition == .resolved)
+        #expect(try await fixture.repository.findings(matching: nil).count == 1)
+        #expect(try await !ManualRequeueAction.closeSuperseded(operationID: operationID, repository: fixture.repository, environment: fixture.environment))
+    }
+
+    @Test(arguments: ["copy", "older", "missing", "archived", "uploading", "failed", "otherSize", "unavailable"])
+    func aStoppedRepairStaysOpenWhileADecisionRemains(_ condition: String) async throws {
+        let fixture = try await Fixture(); defer { fixture.remove() }
+        let (stopped, operationID) = try await replacedDuringRepair(fixture, removesCopy: condition != "copy", age: condition == "older" ? -60 : 60)
+        var output = "fileproviderItems = ({ isUploaded = 1; isUploading = 0; });"
+        switch condition {
+        case "missing": try FileManager.default.removeItem(at: fixture.original)
+        case "archived":
+            var record = try #require(try fixture.environment.operations.records().first)
+            record.archiveID = UUID()
+            try fixture.environment.operations.save(record)
+        case "uploading": output = "fileproviderItems = ({ isUploaded = 0; isUploading = 1; });"
+        case "failed": output = "fileproviderItems = ({ isUploaded = 0; uploadingError = \"Error Domain=NSFileProviderErrorDomain Code=-2005\"; });"
+        case "otherSize": output = "fileproviderItems = ({ isUploaded = 1; isUploading = 0; documentSize = 10; });"
+        default: break
+        }
+        await fixture.runner.setFinalName(output: output, throwing: condition == "unavailable")
+        let closed = (try? await ManualRequeueAction.closeSuperseded(operationID: operationID, repository: fixture.repository, environment: fixture.environment)) ?? false
+        #expect(!closed)
+        #expect(try await fixture.repository.finding(id: stopped.id)?.disposition == .recoveryRequired)
+        #expect(try fixture.environment.operations.records().first?.phase == .recoveryRequired)
+    }
+
+    @Test func aFileReplacedWhileSynologyAnswersKeepsTheRepairOpen() async throws {
+        let fixture = try await Fixture(); defer { fixture.remove() }
+        let (_, operationID) = try await replacedDuringRepair(fixture)
+        var environment = fixture.environment
+        environment.runner = ReplacingRunner(file: fixture.original)
+        #expect(try await !ManualRequeueAction.closeSuperseded(operationID: operationID, repository: fixture.repository, environment: environment))
+        #expect(try environment.operations.records().first?.phase == .recoveryRequired)
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func aStoppedRepairNamesOnlyTheCopiesThatExist(original: Bool, copy: Bool) async throws {
+        let fixture = try await Fixture(); defer { fixture.remove() }
+        let published = try await ManualRequeueAction.perform(id: fixture.finding.id, repository: fixture.repository, environment: fixture.environment)
+        if original { try Data("newer-export-B".utf8).write(to: fixture.original) }
+        else { try FileManager.default.removeItem(at: fixture.original) }
+        if !copy { try FileManager.default.removeItem(atPath: try #require(published.retryPath)) }
+        let stopped = try await ManualRequeueAction.perform(id: published.id, repository: fixture.repository, environment: fixture.environment)
+        let expected = switch (original, copy) {
+        case (true, true): "both still in the folder"
+        case (true, false): "the repair copy is not"
+        case (false, true): "the original is not"
+        case (false, false): "Neither the original nor the repair copy"
+        }
+        #expect(stopped.eligibilityBlockReason?.contains(expected) == true)
+    }
+
     @Test func legacyRetryIsNeverRepublished() async throws {
         let fixture = try await Fixture(); defer { fixture.remove() }
         var legacy = fixture.finding
@@ -579,6 +661,15 @@ private actor FixtureRunner: CommandRunning {
         }
         if mode == .timeout { throw CocoaError(.fileReadUnknown) }
         return CommandResult(exitCode: 0, standardOutput: "fileproviderItems = ({ isUploaded = 1; isUploading = 0; itemIdentifier = retry1; });", standardError: "")
+    }
+}
+
+/// Rewrites the file before answering, as an export finishing mid-check would.
+private struct ReplacingRunner: CommandRunning {
+    let file: URL
+    func run(executable: URL, arguments: [String]) async throws -> CommandResult {
+        try Data("an even newer export".utf8).write(to: file)
+        return CommandResult(exitCode: 0, standardOutput: "fileproviderItems = ({ isUploaded = 1; isUploading = 0; });", standardError: "")
     }
 }
 

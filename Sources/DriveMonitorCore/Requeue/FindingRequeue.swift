@@ -126,6 +126,9 @@ public enum FindingRequeue {
         case .undone:
             finding.disposition = .resolved
             finding.providerState = "Original restored; retained copy is in Recovery"
+        case .ignored where journal.supersededAt != nil:
+            finding.disposition = .resolved
+            finding.providerState = supersededState
         case .ignored:
             finding.disposition = .ignored
         case .recoveryRequired:
@@ -140,6 +143,8 @@ public enum FindingRequeue {
 public extension FindingRequeue {
     /// Provider state of a placed replacement whose final filename Synology reports as failing.
     static let finalNameFailedState = "Final filename upload failed"
+    /// Provider state of a stopped repair whose original was replaced by a newer file that uploaded.
+    static let supersededState = "Replaced by a newer version that uploaded"
 }
 
 public extension FindingSnapshot {

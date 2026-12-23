@@ -62,7 +62,7 @@ public struct RetryFinalizer: Sendable {
                       try FileIntegrity.sha256(retry) == retryHash,
                       try FileIntegrity.identity(original).sameContentMetadata(as: sourceIdentity),
                       try FileIntegrity.identity(retry).sameContentMetadata(as: expectedRetry) else {
-                    return .leftInPlace("A file changed after publication or verification. Both versions were kept for review.")
+                    return .leftInPlace("A file changed or was removed after the repair copy was verified. " + SupersededRepair.remainingCopies(original: original, retry: retry))
                 }
                 let archiveID = UUID()
                 journal.archiveID = archiveID

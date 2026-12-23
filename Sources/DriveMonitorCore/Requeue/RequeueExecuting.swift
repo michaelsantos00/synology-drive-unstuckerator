@@ -188,7 +188,7 @@ public enum RequeueExecutor {
             guard FileIntegrity.matches(originalIdentity, source: record.source),
                   try await VerifiedDigests.shared.verify(original, identity: originalIdentity, digest: hash, effects: effects) else {
                 journal.phase = .recoveryRequired
-                journal.message = "The original changed or is missing. Both versions were kept for recovery."
+                journal.message = "The original changed or was removed during the repair. " + SupersededRepair.remainingCopies(original: original, retry: retry)
                 try await persist(journal)
                 return ExecutionReport(outcome: .recoveryRequired(journal.message!), journals: [journal])
             }
@@ -198,7 +198,7 @@ public enum RequeueExecutor {
             guard retryIdentity.sameContentMetadata(as: expected),
                   try await VerifiedDigests.shared.verify(retry, identity: retryIdentity, digest: hash, effects: effects) else {
                 journal.phase = .recoveryRequired
-                journal.message = "The retry changed since publication. Review the retained versions."
+                journal.message = "The repair copy changed or was removed after it was published. " + SupersededRepair.remainingCopies(original: original, retry: retry)
                 try await persist(journal)
                 return ExecutionReport(outcome: .recoveryRequired(journal.message!), journals: [journal])
             }
@@ -212,7 +212,7 @@ public enum RequeueExecutor {
                 let current = try FileIntegrity.identity(retry)
                 guard current.sameContentMetadata(as: expected) else {
                     journal.phase = .recoveryRequired
-                    journal.message = "The retry changed since publication. Review the retained versions."
+                    journal.message = "The repair copy changed or was removed after it was published. " + SupersededRepair.remainingCopies(original: original, retry: retry)
                     try await persist(journal)
                     return ExecutionReport(outcome: .recoveryRequired(journal.message!), journals: [journal])
                 }

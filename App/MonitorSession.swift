@@ -69,7 +69,19 @@ public final class MonitorSession {
                     let interval = schedule[operation.id].map { $0.phase == phase ? min($0.interval * 2, 600) : 60 } ?? 60
                     schedule[operation.id] = (Date().addingTimeInterval(interval), interval, phase)
                 }
-                schedule = schedule.filter { entry in pending.contains { $0.id == entry.key } }
+                // Close stopped repairs a newer, uploaded version made moot. The local checks are cheap; only a repair
+                // that passes them asks Synology, and an upload still in progress is asked about less and less often.
+                let records = (try? env.operations.knownRecords()) ?? []
+                let superseded = records.filter { SupersededRepair.newerFile(for: $0, among: records, undoRoot: env.undoRoot) != nil }
+                for operation in superseded.filter({ (schedule[$0.id]?.due ?? .distantPast) <= Date() }).prefix(2) {
+                    guard !Task.isCancelled else { break }
+                    do { _ = try await ManualRequeueAction.closeSuperseded(operationID: operation.id, repository: repository, environment: env) }
+                    catch RepairAccessError.busy { continue }
+                    catch {}
+                    let interval = schedule[operation.id].map { min($0.interval * 2, 600) } ?? 60
+                    schedule[operation.id] = (Date().addingTimeInterval(interval), interval, operation.phase)
+                }
+                schedule = schedule.filter { entry in (pending + superseded).contains { $0.id == entry.key } }
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
