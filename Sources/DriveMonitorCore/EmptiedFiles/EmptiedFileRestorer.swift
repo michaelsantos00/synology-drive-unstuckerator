@@ -39,24 +39,30 @@ struct EmptiedFileRestorer: Sendable {
     /// Only ever moves forward. Whether it succeeds or not, `settle` has to run after it.
     func restore(_ file: EmptiedFile, from chosen: URL? = nil, report: Report = { _ in }) async throws -> Outcome {
         await report(.preparing)
-        let task = try confirm(file)
+        let task = try await patiently { try confirm(file) }
         let original = URL(fileURLWithPath: file.path)
         if system.isOnlineOnly(original) {
             try await download(original, size: file.size)
             if LocalFileState(file.path)?.size == file.size { return .downloaded }
         }
-        let source = try await findSource(for: file, in: task, chosen: chosen)
+        let source = try await patiently { try await findSource(for: file, in: task, chosen: chosen) }
         try requireSpace(for: file)
         var record = try store.begin(file, in: task.folder)
         record.digest = try await stage(source, for: record, report: report)
         let copy = try await provenCopy(&record, in: task, report: report)
-        await report(.placing)
-        // For a file that is gone, the question below only gives an error that doesn't say so.
-        try confirm(file)
-        guard try await !system.isOpenForWriting(file.path) else {
-            throw EmptiedFileError.changed("An app has this file open for writing, so it wasn’t replaced. Close it there and try again.")
+        try await patiently {
+            // For a file that is gone, the question below only gives an error that doesn't say so.
+            try confirm(file)
+            guard try await !system.isOpenForWriting(file.path) else {
+                throw EmptiedFileError.changed("An app has this file open for writing, so it wasn’t replaced. Close it there and try again.")
+            }
+            // Only now can it no longer be canceled.
+            await report(.placing)
+            do { try await offloaded { [record] in try place(record, checked: copy.identity) } } catch SynologyCatalogError.busy {
+                await report(.checking)
+                throw SynologyCatalogError.busy
+            }
         }
-        try await offloaded { [record] in try place(record, checked: copy.identity) }
         await report(.confirming)
         let isConfirmed = await reachesSynology(record, item: copy.item, in: task)
         // It took no space on this Mac before.
@@ -302,7 +308,7 @@ struct EmptiedFileRestorer: Sendable {
             } else {
                 failure = .notUploaded
             }
-            if let copy = record.copy, try await !discard(copy, of: record).isEmpty {
+            if let copy = record.copy, try await !patiently({ try await discard(copy, of: record) }).isEmpty {
                 throw EmptiedFileError.changed("The new copy was changed, moved, or is open in an app, so the file wasn’t replaced.")
             }
         }
@@ -374,6 +380,21 @@ struct EmptiedFileRestorer: Sendable {
             try await system.pause(Self.checkInterval)
         }
         if system.isOnlineOnly(url) { throw EmptiedFileError.timedOut("Synology Drive didn’t send the file back.") }
+    }
+
+    /// Tries again, for about ten minutes, when macOS or Synology Drive is only too busy to answer. One slow answer mustn't undo an upload
+    /// that took hours. `work` has to ask everything anew each time, because the file can change during a wait.
+    private func patiently<T>(_ work: () async throws -> T) async throws -> T {
+        for _ in 0..<Self.checks(in: 600) {
+            do { return try await work() } catch where error is MonitoringError || error as? SynologyCatalogError == .busy {
+                try await system.pause(Self.checkInterval)
+            }
+        }
+        do { return try await work() } catch is MonitoringError {
+            throw EmptiedFileError.timedOut("macOS couldn’t tell whether an app has the file open. A shared folder that doesn’t respond can cause this.")
+        } catch SynologyCatalogError.busy {
+            throw EmptiedFileError.timedOut("Synology Drive was busy updating its records.")
+        }
     }
 
     /// Time limits are counted in checks. A date would pass while the Mac sleeps, and then a restore would end although nothing is wrong.

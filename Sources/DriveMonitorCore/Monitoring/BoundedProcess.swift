@@ -126,8 +126,9 @@ private final class LimitedCapture: @unchecked Sendable {
 public struct SystemOpenWriteProbe: OpenWriteProbing {
     public init() {}
     public func isOpenForWriting(path: String) async throws -> Bool {
+        // Normally a fraction of a second. But lsof also waits for every connected network folder, wherever the file itself is.
         let result = try await BoundedProcess.run(executable: URL(fileURLWithPath: "/usr/sbin/lsof"),
-            arguments: ["-F", "a", "--", path], timeout: 5, outputLimit: 65_536)
+            arguments: ["-F", "a", "--", path], timeout: 30, outputLimit: 65_536)
         return try Self.interpret(result)
     }
 

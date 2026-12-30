@@ -227,6 +227,77 @@ import Testing
         #expect(fixture.drive.paused >= .seconds(1800))
     }
 
+    /// One busy moment mustn't cost an upload that may have taken hours. Until there is an answer, the restore can still be canceled.
+    @Test func asksAgainWhenMacOSCannotTellWhetherAnAppIsWriting() async throws {
+        let fixture = try Fixture(); defer { fixture.drive.remove() }
+        let steps = Mutex<[EmptiedFileStep]>([]), questions = Mutex(0)
+        fixture.drive.beforeSwap = { _ in
+            #expect(steps.withLock { $0.last } == .checking)
+            guard questions.withLock({ $0 += 1; return $0 }) > 3 else { throw MonitoringError.blocked(reason: "No answer") }
+        }
+        #expect(try await fixture.restore(try fixture.file()) { step in steps.withLock { $0.append(step) } } == .replaced(isConfirmed: true))
+        try fixture.expectRestored()
+        #expect(questions.withLock { $0 } == 4 && fixture.drive.cleared.count == 1)
+    }
+
+    @Test func stopsWhenMacOSNeverTellsWhetherAnAppIsWriting() async throws {
+        let fixture = try Fixture(); defer { fixture.drive.remove() }
+        let file = try fixture.file()
+        fixture.drive.beforeSwap = { _ in throw MonitoringError.blocked(reason: "No answer") }
+        await #expect(throws: EmptiedFileError.timedOut("macOS couldn’t tell whether an app has the file open. A shared folder that doesn’t respond can cause this.")) {
+            try await fixture.restore(file)
+        }
+        try fixture.expectUntouched(file)
+        #expect(fixture.drive.paused >= .seconds(600) && fixture.drive.cleared.count == 1)
+    }
+
+    /// An app can open the file, or someone can save another version, while the restore waits for an answer.
+    @Test(arguments: [false, true]) func looksAgainAtEverythingAfterWaiting(savedOnNAS: Bool) async throws {
+        let fixture = try Fixture(); defer { fixture.drive.remove() }
+        let file = try fixture.file(), hasWaited = Mutex(false)
+        fixture.drive.beforeSwap = { drive in
+            guard hasWaited.withLock({ defer { $0 = true }; return $0 }) else {
+                if savedOnNAS { try drive.changeOnNAS("Client/Reel.mov", "someone else’s edit") } else { drive.openInAnApp(URL(fileURLWithPath: file.path)) }
+                throw MonitoringError.blocked(reason: "No answer")
+            }
+        }
+        await #expect(throws: EmptiedFileError.changed(savedOnNAS ? "This file changed since it was found, so it wasn’t replaced."
+            : "An app has this file open for writing, so it wasn’t replaced. Close it there and try again.")) { try await fixture.restore(file) }
+        #expect(try fixture.read() == "" && fixture.siblings == ["Reel.mov"])
+    }
+
+    /// Synology's records can't be read while it writes to them. Right before the swap, the restore starts over with its last questions,
+    /// and until then it can be canceled again.
+    @Test(arguments: [false, true]) func waitsForSynologysRecords(atTheSwap: Bool) async throws {
+        let fixture = try Fixture(); defer { fixture.drive.remove() }
+        let file = try fixture.file(), questions = Mutex(0), steps = Mutex<[EmptiedFileStep]>([])
+        let journal = fixture.drive.data.appendingPathComponent("session/22/db/file.db-journal")
+        fixture.drive.duringPause = { _ in try? FileManager.default.removeItem(at: journal) }
+        if atTheSwap {
+            fixture.drive.beforeSwap = { _ in
+                #expect(steps.withLock { $0.last } == .checking)
+                if questions.withLock({ $0 += 1; return $0 }) == 1 { try Data().write(to: journal) }
+            }
+        } else {
+            try Data().write(to: journal)
+        }
+        #expect(try await fixture.restore(file) { step in steps.withLock { $0.append(step) } } == .replaced(isConfirmed: true))
+        try fixture.expectRestored()
+        #expect(questions.withLock { $0 } == (atTheSwap ? 2 : 0) && fixture.drive.cleared.count == 1)
+    }
+
+    @Test func goesOnWithTheNextCopyWhenMacOSIsBusyInBetween() async throws {
+        let fixture = try Fixture(); defer { fixture.drive.remove() }
+        let questions = Mutex(0)
+        fixture.drive.badRecords = 1
+        fixture.drive.beforeDeletion = { _, _ in
+            if questions.withLock({ $0 += 1; return $0 }) == 1 { throw MonitoringError.blocked(reason: "No answer") }
+        }
+        #expect(try await fixture.restore(try fixture.file()) == .replaced(isConfirmed: true))
+        try fixture.expectRestored()
+        #expect(fixture.drive.cleared.count == 2)
+    }
+
     /// When the Mac wakes up, any date set as a limit has passed, although nothing went wrong.
     @Test(arguments: [EmptiedFileStep.uploading, .checking, .confirming]) func goesOnAfterTheMacSlept(during step: EmptiedFileStep) async throws {
         let fixture = try Fixture(); defer { fixture.drive.remove() }
