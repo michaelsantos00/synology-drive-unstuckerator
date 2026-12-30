@@ -163,6 +163,8 @@ Also from those reports: the app could write more to disk than the 2 GB a day ma
 
 In first use, a restore failed at its last step after the upload, because the question whether an app has the file open got no answer within five seconds while the NAS was busy. The app now waits longer for that answer and asks again for up to half an hour, and does the same when Synology Drive's records are busy.
 
+Welcome opened at every launch on a Mac that uses only Git Sync, because **Not Now** closed the window without being remembered.
+
 The tests were checked by removing one safety check at a time. One of 173 removals stays unnoticed. It needs an edit in the middle of a read.
 
 ## Left as is, by policy

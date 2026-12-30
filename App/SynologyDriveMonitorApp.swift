@@ -19,7 +19,10 @@ public struct SynologyDriveMonitorApp: App {
                              pickGitFolders: FolderPicking.pickGitRecoveryFolders, callbacks: callbacks)
         if case .failure(let error) = initialization { model.lastErrorText = "Local recovery storage could not be opened: \(error.localizedDescription)" }
         AppDelegate.onReopen = { [weak model] in model?.handleReopen() }
-        AppDelegate.onTerminate = { [session] in await session?.shutdown() }
+        AppDelegate.onTerminate = { [session, weak model] in
+            model?.isQuitting = true
+            await session?.shutdown()
+        }
         FindingNotifier.install { [weak model] findingID, list in
             model?.showActivity(selecting: findingID, filter: list ?? (findingID == nil ? .all : nil))
         }

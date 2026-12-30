@@ -51,6 +51,9 @@ public struct MonitorCallbacks {
     public var restoreEmptiedFiles: (([String], URL?) async -> Void)?
     public var cancelEmptiedFileRestores: (([String]?) async -> Void)?
     public var setEmptiedFilesIgnored: ((Bool, [String]) async throws -> Void)?
+    /// Whether Welcome was closed before, which keeps it closed at launch.
+    public var loadWelcomeDismissed: (() -> Bool)?
+    public var saveWelcomeDismissed: (() -> Void)?
     public init() {}
 }
 
@@ -207,9 +210,20 @@ public final class AppModel {
         if activitySelection == id, !activityFilter.includes(finding) { activityFilter = .containing(finding) }
     }
 
+    /// Whether nothing is in use yet. Git Sync works without a watched folder.
+    private var needsSetup: Bool { needsRootConfirmation && !gitRecovery.settings.hasFolders }
+
     /// Opening the app again while it runs shows something instead of silently doing nothing.
     public func handleReopen() {
-        present(needsRootConfirmation ? .welcome : .activity)
+        present(needsSetup ? .welcome : .activity)
+    }
+
+    /// Quitting closes Welcome too, but isn't an answer to it.
+    @ObservationIgnored public var isQuitting = false
+
+    /// Closing Welcome without choosing a folder, with Not Now or otherwise, means it shouldn't open by itself again.
+    public func welcomeClosed() {
+        if needsRootConfirmation, !isQuitting { callbacks.saveWelcomeDismissed?() }
     }
 
     public func dismissError() { lastErrorText = nil }
@@ -429,11 +443,13 @@ public final class AppModel {
     }
 
     public func restoreSavedMonitoring() async {
+        var failed = false
         defer {
             isRestoring = false
             scheduleAutomaticRepair()
-            // A menu-bar app shows nothing at launch; first-run setup needs a window to be found.
-            if needsRootConfirmation { present(.welcome) }
+            // A menu-bar app shows nothing at launch. First-run setup needs a window to be found, and so does an error that
+            // keeps the saved folders from loading.
+            if needsRootConfirmation, failed || (needsSetup && callbacks.loadWelcomeDismissed?() != true) { present(.welcome) }
         }
         if callbacks.scan != nil { freshScanRequiredSince = Date() }
         await refreshGitRecovery()
@@ -483,6 +499,7 @@ public final class AppModel {
             isPaused = true
             lastErrorText = error.localizedDescription
             needsRootConfirmation = watchedRoots.isEmpty
+            failed = true
         }
     }
 

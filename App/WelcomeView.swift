@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// First-run setup. A menu-bar app shows nothing at launch, so this window explains where the app
-/// lives and gets one folder watched.
+/// lives and gets one folder watched. Once closed, it opens only when asked for.
 public struct WelcomeView: View {
     @Bindable var model: AppModel
     @Environment(\.dismissWindow) private var dismissWindow
@@ -37,6 +37,7 @@ public struct WelcomeView: View {
         .onChange(of: configured) { _, done in
             if done { AccessibilityNotification.Announcement("Watching \(model.watchedFolderSummary).").post() }
         }
+        .onDisappear { model.welcomeClosed() }
     }
 
     private func feature(_ symbol: String, _ title: String, _ detail: String) -> some View {
