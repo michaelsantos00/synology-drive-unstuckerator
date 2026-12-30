@@ -82,7 +82,7 @@ struct EmptiedFileRestorer: Sendable {
         return .finished(notes)
     }
 
-    /// Makes sure the contents are in the synced folder for good: under the original's name, or beside it when another file took that.
+    /// Makes sure the contents are in the synced folder for good: under the original's name, or beside it when something else has that now.
     /// Nil when the original was never moved, so there is nothing to finish.
     private func placed(_ interrupted: EmptiedFileRestore) throws -> EmptiedFileRestore? {
         guard interrupted.phase != .placed else { return interrupted }
@@ -95,11 +95,13 @@ struct EmptiedFileRestorer: Sendable {
             return nil
         } else if let copy = record.copy, let identity = intactCopy(of: record) {
             if LocalFileState.isGone(original.path) {
-                try FileIntegrity.coordinated(original: original, retry: copy.url) { _, _ in
+                let isPlaced = try FileIntegrity.coordinated(original: original, retry: copy.url) { _, _ in
                     guard try FileIntegrity.identity(copy.url) == identity else { throw EmptiedFileError.changed("The new copy changed just now.") }
+                    guard try !hasOtherVersion(record.file) else { return false }
                     try FileIntegrity.moveExclusively(copy.url, original)
+                    return true
                 }
-                record.copy?.path = original.path
+                if isPlaced { record.copy?.path = original.path }
             }
         } else if !LocalFileState.isGone(record.stagedURL.path) {
             // Something happened to the copy since it was checked. The work folder still has the contents.
@@ -109,12 +111,24 @@ struct EmptiedFileRestorer: Sendable {
                 record.replacedCopy = LocalFileState.isGone(copy.path) ? nil : copy
             }
             try FileManager.default.createDirectory(at: original.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try move(record.stagedURL, to: LocalFileState.isGone(original.path) ? original : freeURL(beside: original), for: &record)
+            let isNameFree = try LocalFileState.isGone(original.path) && !hasOtherVersion(record.file)
+            try move(record.stagedURL, to: isNameFree ? original : freeURL(beside: original), for: &record)
         }
         // Otherwise an earlier cleanup already moved the contents to the place on record.
         record.phase = .placed
         try store.save(record)
         return record
+    }
+
+    /// Whether Synology Drive has another version on record under the file's name. While a restore was interrupted, someone may have saved
+    /// one on the NAS that isn't on this Mac yet.
+    private func hasOtherVersion(_ file: EmptiedFile) throws -> Bool {
+        let tasks: [SynologyCatalog.SyncTask]
+        // In a folder that nothing syncs anymore, there is nothing it could replace.
+        do { tasks = try catalog.tasks() } catch SynologyCatalogError.missing { return false }
+        guard let task = tasks.first(where: { $0.isOnDemand && $0.contains(file.path) }) else { return false }
+        let item = try catalog.withItems(of: task) { try $0.item(at: task.relativePath(of: file.path)) }
+        return item.map { !$0.isFile || $0.size > 0 && $0.hash != file.hash } ?? false
     }
 
     private func undo(_ record: EmptiedFileRestore) async throws -> [EmptiedFileNote] {

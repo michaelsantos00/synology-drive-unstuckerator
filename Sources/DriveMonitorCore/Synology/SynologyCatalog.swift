@@ -152,7 +152,9 @@ public struct SynologyCatalog: Sendable {
     /// Additions to the log beside it are harmless: SQLite checks every entry there and ignores an unfinished one.
     private static func clone(_ source: URL, to destination: URL) throws -> Bool {
         let journal = source.path + "-journal"
-        guard let before = state(source.path) else { throw SynologyCatalogError.missing }
+        guard let before = state(source.path) else {
+            throw LocalFileState.isGone(source.path) ? SynologyCatalogError.missing : .unreadable(String(cString: strerror(errno)))
+        }
         guard access(journal, F_OK) != 0 else { return false }
         guard clonefile(source.path, destination.path, 0) == 0 else { throw SynologyCatalogError.unreadable(String(cString: strerror(errno))) }
         if clonefile(source.path + "-wal", destination.path + "-wal", 0) != 0, errno != ENOENT {

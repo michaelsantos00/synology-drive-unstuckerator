@@ -73,6 +73,11 @@ import Testing
         #expect(throws: SynologyCatalogError.self) { try drive.catalog.tasks() }
         try FileManager.default.removeItem(at: list)
         #expect(throws: SynologyCatalogError.missing) { try drive.catalog.tasks() }
+        // Without permission for the folder, nothing says that they're missing.
+        let folder = list.deletingLastPathComponent().path
+        chmod(folder, 0)
+        defer { chmod(folder, 0o700) }
+        #expect(throws: SynologyCatalogError.unreadable("Permission denied")) { try drive.catalog.tasks() }
     }
 
     /// Synology merges its log into the database again and again. Copies of the two from different moments don't belong together.

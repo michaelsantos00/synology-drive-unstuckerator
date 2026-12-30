@@ -763,6 +763,56 @@ import Testing
         #expect(fixture.workFolders.isEmpty)
     }
 
+    enum RecordedVersion: CaseIterable { case same, newer, folder, empty, none, notSyncedAnymore, noSynologyDrive }
+
+    /// While the app was away, someone can have saved a newer version on the NAS that isn't in this Mac's folder yet. Under its name, the
+    /// restored contents would replace it there.
+    @Test(arguments: RecordedVersion.allCases, [false, true])
+    func neverTakesTheNameOfANewerVersionAfterACrash(_ version: RecordedVersion, copyWasEdited: Bool) async throws {
+        let fixture = try Fixture(); defer { fixture.drive.remove() }
+        let copy = try #require(try interrupted(fixture, phase: .placing, originalSetAside: true).copy), drive = fixture.drive
+        if copyWasEdited { try Self.edit(copy.url, "edited") }
+        let newer = "size = 8, hash = '\(SynologyStandIn.hash(Data("new work".utf8)))'"
+        switch version {
+        case .same: break
+        case .newer: try drive.changeRecord(fixture.path, newer)
+        case .folder: try drive.changeRecord(fixture.path, "type = 'folder', size = 0, hash = ''")
+        case .empty: try drive.changeRecord(fixture.path, "size = 0, hash = '\(SynologyStandIn.hash(Data()))'")
+        case .none: try drive.changeRecord(fixture.path, nil)
+        case .notSyncedAnymore, .noSynologyDrive:
+            // What it recorded last doesn't matter anymore.
+            try drive.changeRecord(fixture.path, newer)
+            if version == .notSyncedAnymore { try drive.saveTasks([]) } else { try FileManager.default.removeItem(at: drive.data) }
+        }
+        guard case .finished(var notes) = try await fixture.settle() else { return #expect(Bool(false), "It wasn’t finished.") }
+        if copyWasEdited { #expect(notes.popLast() == .copyLeftBehind(copy.name)) }
+        if version == .newer || version == .folder {
+            #expect(LocalFileState.isGone(fixture.url.path))
+            guard case .nameTaken(let name)? = notes.popLast() else { return #expect(Bool(false), "It didn’t say where the contents are.") }
+            #expect(try String(contentsOf: copy.url.deletingLastPathComponent().appendingPathComponent(name), encoding: .utf8) == fixture.contents)
+            #expect(try fixture.siblings.count == (copyWasEdited ? 2 : 1))
+        } else {
+            #expect(try fixture.read() == fixture.contents)
+            #expect(try fixture.copies == (copyWasEdited ? ["edited"] : []))
+        }
+        #expect(notes.isEmpty && fixture.workFolders.isEmpty)
+    }
+
+    /// Until that can be told, the contents are safe where they are.
+    @Test(arguments: ["busy", "unreadable"], [false, true])
+    func waitsWhileItCannotTellWhetherThereIsANewerVersion(_ records: String, copyWasEdited: Bool) async throws {
+        let fixture = try Fixture(); defer { fixture.drive.remove() }
+        let record = try interrupted(fixture, phase: .placing, originalSetAside: true), copy = try #require(record.copy)
+        if copyWasEdited { try Self.edit(copy.url, "edited") }
+        let folder = fixture.drive.data.appendingPathComponent("db"), journal = folder.appendingPathComponent("sys.sqlite-journal")
+        if records == "busy" { try Data().write(to: journal) } else { chmod(folder.path, 0) }
+        await #expect(throws: records == "busy" ? SynologyCatalogError.busy : .unreadable("Permission denied")) { try await fixture.settle() }
+        #expect(try fixture.siblings == [copy.name] && fixture.store.state.active == record)
+        if records == "busy" { try FileManager.default.removeItem(at: journal) } else { chmod(folder.path, 0o700) }
+        #expect(try await fixture.settle() == .finished(copyWasEdited ? [.copyLeftBehind(copy.name)] : []))
+        #expect(try fixture.read() == fixture.contents)
+    }
+
     /// The app makes the recovery wait between its comparison and the move. If the recovery is late, it sees the change at once.
     @Test func neverPlacesACopyThatAnAppIsSaving() async throws {
         let fixture = try Fixture(); defer { fixture.drive.remove() }

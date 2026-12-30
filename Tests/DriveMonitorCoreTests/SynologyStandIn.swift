@@ -146,6 +146,12 @@ final class SynologyStandIn: @unchecked Sendable {
         }
     }
 
+    /// Changes what Synology Drive has on record for a file, also when the file isn't in the folder. Nil: it was deleted on the NAS.
+    func changeRecord(_ path: String, _ values: String?) throws {
+        guard let id = try record(path)?.id else { throw CocoaError(.fileNoSuchFile) }
+        lock.withLock { run(values.map { "update items set \($0) where id = \(id)" } ?? "delete from items where id = \(id)") }
+    }
+
     /// Empties a file without touching its modification date.
     func empty(_ url: URL) throws {
         let modified = try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
