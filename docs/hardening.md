@@ -150,9 +150,14 @@ A third review found that one of these fixes was still incomplete, and two more 
 - When a result could not be saved in Activity, as on a full disk, the restore's record was removed all the same. Then nothing said anymore where an app's saved work had been put. The record now stays until the result is saved.
 - Found while fixing these: a copy that was moved during its upload, for example because its folder was renamed, stayed there without a word; and a restore gave up when the Mac woke from sleep, because its time limits were dates.
 
+A fourth review found that two of these fixes were incomplete:
+
+- A newer version on the NAS was not recognized when it was empty. The restored contents still took the name of a file someone had emptied on purpose. Any other version now keeps it.
+- When a copy had been moved and another file had its old name by then, only that file was reported, not where the copy is. Both are now reported.
+
 Found afterwards, in macOS's resource reports about the installed version: comparing or exporting a file kept all of its contents in memory, so a repair or restore needed as much memory as the file is large. Each block is now released before the next one is read.
 
-The tests were checked by removing one safety check at a time. One of 159 removals stays unnoticed. It needs an edit in the middle of a read.
+The tests were checked by removing one safety check at a time. One of 164 removals stays unnoticed. It needs an edit in the middle of a read.
 
 ## Left as is, by policy
 
