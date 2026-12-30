@@ -128,13 +128,27 @@ private struct GitFixture {
         return padded
     }
 
+    func commit(_ message: String, in repository: String = ".") throws {
+        try git(["-C", repository, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                 "commit", "--allow-empty", "-qm", message])
+    }
+
+    /// Everything Git created read-only, which is what Synology cannot replace.
+    func readOnlyFiles(in directory: String) throws -> [URL] {
+        let url = root.appendingPathComponent(directory, isDirectory: true)
+        let contents = try #require(FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil))
+        return contents.compactMap { ($0 as? URL)?.standardizedFileURL }.filter { mode($0) == 0o444 }
+    }
+
     @discardableResult
     func git(_ arguments: [String]) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.currentDirectoryURL = root
         process.arguments = arguments
-        process.environment = ["PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"]
+        // Git before 2.41, which older Xcodes include, writes reverse indexes only when asked.
+        process.environment = ["PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                               "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "pack.writeReverseIndex", "GIT_CONFIG_VALUE_0": "true"]
         let output = Pipe()
         process.standardOutput = output
         process.standardError = output
@@ -251,7 +265,7 @@ private struct GitFixture {
         try fixture.git(["update-ref", "refs/tags/test-blob", id])
         try Data("unreachable".utf8).write(to: payload)
         try fixture.git(["hash-object", "-w", "payload"])
-        try fixture.git(["-c", "pack.writeReverseIndex=true", "repack", "--cruft", "-d", "-q"])
+        try fixture.git(["repack", "--cruft", "-d", "-q"])
         let directory = fixture.root.appendingPathComponent(".git/objects/pack")
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         #expect(Set(files.map(\.pathExtension)) == ["pack", "idx", "rev", "mtimes"])
@@ -262,6 +276,141 @@ private struct GitFixture {
             #expect(fixture.mode(url) == 0o444)
             #expect(try Data(contentsOf: url) == before)
         }
+    }
+
+    @Test(arguments: ["sha1", "sha256"])
+    func verifiesEveryReadOnlyFileGitWritesToAStore(format: String) throws {
+        let fixture = try GitFixture()
+        defer { fixture.cleanup() }
+        try fixture.git(["init", "--quiet", "--template=", "--object-format=\(format)", "source"])
+        try fixture.git(["-C", "source", "config", "uploadpack.allowFilter", "true"])
+        try fixture.commit("one", in: "source")
+        try fixture.git(["-C", "source", "repack", "-adbq"])
+        try fixture.git(["-C", "source", "commit-graph", "write", "--reachable"])
+        try verifyReadOnlyFiles(in: "source", of: fixture, kinds: [.pack, .index, .reverseIndex, .bitmap, .commitGraph])
+
+        // Partial clones mark their packs with .promisor files. Split graphs replace the single
+        // file with a chain that lists one graph per layer.
+        try fixture.git(["clone", "--quiet", "--filter=blob:none", "file://\(fixture.root.path)/source", "clone"])
+        try fixture.git(["-C", "clone", "repack", "-adq"])
+        try fixture.git(["-C", "clone", "commit-graph", "write", "--reachable", "--split=replace"])
+        try fixture.commit("two", in: "clone")
+        try fixture.git(["-C", "clone", "commit-graph", "write", "--reachable", "--split=no-merge"])
+        try fixture.git(["-C", "clone", "repack", "-dq"])
+        try fixture.git(["-C", "clone", "multi-pack-index", "write", "--bitmap"])
+        try fixture.commit("three", in: "clone")
+        let names = try fixture.readOnlyFiles(in: "clone/.git/objects").map(\.lastPathComponent)
+        #expect(names.filter { $0.hasSuffix(".graph") }.count == 2)
+        #expect(names.contains { $0.hasPrefix("multi-pack-index-") && $0.hasSuffix(".bitmap") })
+        try verifyReadOnlyFiles(in: "clone", of: fixture, kinds: [.looseObject, .pack, .index, .reverseIndex,
+                                                                  .promisor, .bitmap, .commitGraph, .commitGraphChain])
+    }
+
+    private func verifyReadOnlyFiles(in repository: String, of fixture: GitFixture, kinds: Set<GitSyncFileKind>) throws {
+        let files = try fixture.readOnlyFiles(in: repository + "/.git/objects")
+        #expect(files.filter { GitSyncFile.kind(for: $0.path) == nil }.isEmpty)
+        #expect(Set(files.compactMap { GitSyncFile.kind(for: $0.path) }) == kinds)
+        for url in files {
+            let before = try Data(contentsOf: url)
+            let verified = try GitSyncFile.verifyAndAddOwnerWrite(path: url.path, root: fixture.root.path)
+            #expect(fixture.mode(url) == 0o644)
+            try fixture.restore(verified, confirmedDownload: true)
+            #expect(fixture.mode(url) == 0o444)
+            #expect(try Data(contentsOf: url) == before)
+        }
+    }
+
+    @Test(arguments: [40, 64])
+    func recognizesOnlyExactStorePaths(hashLength: Int) {
+        let hash = String(repeating: "1a", count: hashLength / 2)
+        func kind(_ path: String) -> GitSyncFileKind? {
+            GitSyncFile.kind(for: "/Code/App/.git/" + path.replacingOccurrences(of: "HASH", with: hash)
+                .replacingOccurrences(of: "OBJECT", with: "1a/" + hash.dropFirst(2)))
+        }
+        for (path, expected) in [
+            ("objects/info/commit-graph", GitSyncFileKind.commitGraph),
+            ("objects/info/commit-graphs/graph-HASH.graph", .commitGraph),
+            ("objects/info/commit-graphs/commit-graph-chain", .commitGraphChain),
+            ("objects/pack/pack-HASH.bitmap", .bitmap),
+            ("objects/pack/multi-pack-index-HASH.bitmap", .bitmap),
+            ("objects/pack/pack-HASH.promisor", .promisor),
+            ("modules/lib/objects/OBJECT", .looseObject),
+            ("modules/lib/modules/nested/objects/info/commit-graph", .commitGraph),
+            // A submodule's name is its path, and that can contain a folder called "objects".
+            ("modules/vendor/objects/objects/pack/pack-HASH.idx", .index),
+        ] {
+            #expect(kind(path) == expected, "\(path)")
+        }
+        for path in ["objects/info/packs", "objects/info/alternates", "objects/info/commit-graph.lock",
+                     "objects/info/commit-graphs/commit-graph", "objects/info/commit-graphs/graph-xyz.graph",
+                     "objects/info/commit-graphs/pack-HASH.graph", "objects/pack/multi-pack-index",
+                     "objects/pack/multi-pack-index-HASH.pack", "objects/pack/pack-HASH.keep",
+                     "objects/pack/pack-HASH.idx.tmp", "objects/pack/graph-HASH.graph", "objects/pack/commit-graph",
+                     "modules/objects/OBJECT", "modules/lib/info/commit-graph", "modules/lib/objects",
+                     "hooks/objects/OBJECT", "lfs/objects/OBJECT"] {
+            #expect(kind(path) == nil, "\(path)")
+        }
+    }
+
+    @Test func rejectsDamagedOrMisnamedGraphsBitmapsAndLists() throws {
+        let fixture = try GitFixture()
+        defer { fixture.cleanup() }
+        try fixture.git(["init", "--quiet", "--template=", "--object-format=sha1"])
+        try fixture.commit("one")
+        try fixture.git(["repack", "-adbq"])
+        try fixture.git(["commit-graph", "write", "--reachable"])
+        let store = fixture.root.appendingPathComponent(".git/objects")
+        let graph = try Data(contentsOf: store.appendingPathComponent("info/commit-graph"))
+        let bitmapURL = try #require(try fixture.readOnlyFiles(in: ".git/objects/pack").first { $0.pathExtension == "bitmap" })
+        let bitmap = try Data(contentsOf: bitmapURL)
+        var damagedGraph = graph, damagedBitmap = bitmap
+        damagedGraph[graph.count / 2] ^= 1
+        damagedBitmap[bitmap.count - 21] ^= 1
+        // The checksum is right, but the only chunk-table entry points past the end of the file.
+        let badTable = Data("CGPH".utf8) + Data([1, 1, 0, 0]) + Data(repeating: 0, count: 11) + Data([99])
+        let hash = String(repeating: "1a", count: 20)
+        let chain = "info/commit-graphs/commit-graph-chain", promisor = "pack/pack-\(hash).promisor"
+        for (path, bytes) in [
+            ("info/commit-graph", damagedGraph), ("info/commit-graph", Data(graph.dropLast())), ("info/commit-graph", Data()),
+            ("info/commit-graph", badTable + Data(Insecure.SHA1.hash(data: badTable))),
+            ("info/commit-graphs/graph-\(hash).graph", graph),
+            ("pack/" + bitmapURL.lastPathComponent, damagedBitmap), ("pack/pack-\(hash).bitmap", bitmap),
+            (chain, Data()), (chain, Data(hash.utf8)), (chain, Data((hash.uppercased() + "\n").utf8)),
+            (chain, Data((hash + "\r\n").utf8)), (chain, Data((hash + "\n\n").utf8)),
+            (chain, Data((hash + "\n" + hash + "\n").utf8)), (chain, Data((hash + "\n" + hash + "1a1a\n").utf8)),
+            (promisor, Data("not a list of objects\n".utf8)), (promisor, Data((hash + "\n").utf8)),
+            (promisor, Data((hash + " refs/heads/main").utf8)),
+        ] {
+            let url = store.appendingPathComponent(path)
+            try? FileManager.default.removeItem(at: url)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: url.path)
+            #expect(throws: GitSyncRecoveryError.self, "\(path) \(bytes.count)") {
+                try GitSyncFile.verifyAndAddOwnerWrite(path: url.path, root: fixture.root.path)
+            }
+            #expect(fixture.mode(url) == 0o444)
+        }
+    }
+
+    @Test func acceptsANewerCommitGraphAfterAConfirmedDownload() throws {
+        let fixture = try GitFixture()
+        defer { fixture.cleanup() }
+        try fixture.git(["init", "--quiet", "--template="])
+        try fixture.commit("one")
+        try fixture.git(["commit-graph", "write", "--reachable"])
+        let url = fixture.root.appendingPathComponent(".git/objects/info/commit-graph")
+        let record = try GitSyncFile.verifyAndAddOwnerWrite(path: url.path, root: fixture.root.path)
+        let older = try Data(contentsOf: url)
+        try fixture.commit("two")
+        try fixture.git(["commit-graph", "write", "--reachable"])
+        let newer = try Data(contentsOf: url)
+        #expect(newer != older)
+        // Synology's replacement arrives with ordinary permissions.
+        _ = try fixture.replace(url, with: newer, mode: 0o644)
+        try fixture.restore(record, confirmedDownload: true)
+        #expect(fixture.mode(url) == 0o444)
+        #expect(try Data(contentsOf: url) == newer)
     }
 
     @Test func rejectsMalformedOrMisnamedPackSidecars() throws {
@@ -557,6 +706,16 @@ private struct GitFixture {
         #expect(donePath == "/Apps/Minutes/.git/objects/6a/a590cda4b133e4dd431610df5889a407af2c62")
         #expect(GitSyncLogParser.parse("not a daemon log line") == nil)
     }
+
+    @Test(arguments: ["( 1021:91520)", "( 1021: 3744)", "(51021: 3744)", "(51021:91520)"])
+    func readsProcessAndThreadIDsWithAndWithoutPadding(ids: String) {
+        let line = "2026-12-08T21:56:56 \(ids) [INFO] error-handler.cpp(79): Handle error: (0) Successful."
+        guard case .successful(let thread, _)? = GitSyncLogParser.parse(line) else {
+            Issue.record("Expected success")
+            return
+        }
+        #expect(thread == (ids.contains("3744") ? "3744" : "91520"))
+    }
 }
 
 @Suite struct GitSyncRecoveryJournalTests {
@@ -777,6 +936,48 @@ private struct GitFixture {
         await service.tickForTesting()
         #expect(fixture.mode(object) == 0o444)
         #expect(await service.snapshot().records.first?.state == .restored)
+    }
+
+    @Test func completionLoggedByAPaddedThreadIDEndsTheRepair() async throws {
+        let fixture = try GitFixture()
+        defer { fixture.cleanup() }
+        let (service, _, log) = try makeService(fixture: fixture, clock: Clock())
+        let object = try fixture.writeObject(raw: Data("tree 0\0".utf8))
+        let relative = String(object.path.dropFirst(fixture.root.path.count))
+        await service.tickForTesting()
+        for _ in 0..<2 {
+            try append(event("PullEvent", relative), to: log)
+            try append(errorLine(path: object.path), to: log)
+        }
+        await service.tickForTesting()
+        #expect(fixture.mode(object) == 0o644)
+        try append(event("DoneEvent", relative).replacingOccurrences(of: "( 1021:100)", with: "( 1021: 3744)"), to: log)
+        await service.tickForTesting()
+        #expect(fixture.mode(object) == 0o444)
+        #expect(await service.snapshot().records.first?.state == .restored)
+    }
+
+    @Test func aSelectedRepositoryCoversItsSubmodulesButNotNestedRepositories() throws {
+        let fixture = try GitFixture()
+        defer { fixture.cleanup() }
+        for repository in ["library", "app", "app/nested"] {
+            try fixture.git(["init", "-q", repository])
+            try fixture.commit("one", in: repository)
+        }
+        try fixture.git(["-C", "app", "-c", "protocol.file.allow=always", "submodule", "--quiet", "add",
+                         fixture.root.path + "/library", "vendor/objects"])
+        try fixture.commit("two", in: "app/vendor/objects")
+        let app = fixture.root.appendingPathComponent("app").path
+        let settings = GitSyncRecoverySettings(isEnabled: true, repositories: [app])
+        let submodule = try fixture.readOnlyFiles(in: "app/.git/modules/vendor/objects/objects")
+        #expect(!submodule.isEmpty)
+        for url in submodule {
+            #expect(GitSyncFile.kind(for: url.path) == .looseObject)
+            #expect(settings.root(forGitFile: url.path) == app)
+        }
+        for url in try fixture.readOnlyFiles(in: "app/nested/.git/objects") {
+            #expect(settings.root(forGitFile: url.path) == nil)
+        }
     }
 
     @Test func repeatedErrorGrantsTemporaryWriteAndSuccessRestoresIt() async throws {

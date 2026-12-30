@@ -4,7 +4,7 @@ import SwiftUI
 
 public enum ActivityFilter: String, CaseIterable, Identifiable, Hashable, Sendable {
     case needsAttention, checking, repairing, recent
-    case recovery
+    case recovery, emptied
     case all, existing, earlier, ignored, compatibility
     public var id: String { rawValue }
 
@@ -32,6 +32,7 @@ public enum ActivityFilter: String, CaseIterable, Identifiable, Hashable, Sendab
         case .repairing: "Repairing"
         case .recent: "Recent"
         case .recovery: "Retained Files"
+        case .emptied: "Empty on This Mac"
         case .all: "All Activity"
         case .existing: "Found at Setup"
         case .earlier: "Earlier Versions"
@@ -47,6 +48,7 @@ public enum ActivityFilter: String, CaseIterable, Identifiable, Hashable, Sendab
         case .repairing: "arrow.triangle.2.circlepath"
         case .recent: "checkmark.circle"
         case .recovery: "archivebox"
+        case .emptied: "arrow.down.doc"
         case .all: "list.bullet.rectangle"
         case .existing: "flag"
         case .earlier: "clock.arrow.circlepath"
@@ -76,6 +78,7 @@ public enum ActivityFilter: String, CaseIterable, Identifiable, Hashable, Sendab
         case .repairing: FindingQueue.repairing.includes(finding)
         case .recent: FindingQueue.recent.includes(finding)
         case .recovery: finding.disposition == .recoveryRequired
+        case .emptied: false
         case .existing: finding.disposition == .existingNeedsReview
         case .earlier: finding.disposition == .sourceChanged
         case .ignored: finding.disposition == .ignored
@@ -101,6 +104,7 @@ public enum ActivityFilter: String, CaseIterable, Identifiable, Hashable, Sendab
         case .earlier: "No Earlier Versions"
         case .ignored: "No Ignored Files"
         case .recovery: "No Retained Files"
+        case .emptied: "No Empty Files"
         case .all: "No Activity Yet"
         case .compatibility: "No Errors"
         }
@@ -116,6 +120,7 @@ public enum ActivityFilter: String, CaseIterable, Identifiable, Hashable, Sendab
         case .earlier: "When a tracked file changes, moves, or is deleted, its older observation is kept here."
         case .ignored: "Versions you chose to ignore appear here."
         case .recovery: "Originals replaced by Fix are kept here for Undo and recovery."
+        case .emptied: "Files that are empty on this Mac but not on the NAS appear here."
         case .all: "Scans, repairs, and setting changes are recorded here."
         case .compatibility: "Blocked checks and stopped repairs are recorded here."
         }
@@ -186,6 +191,9 @@ public struct ActivityView: View {
                 Label(ActivityFilter.recovery.title, systemImage: ActivityFilter.recovery.symbolName)
                     .badge(model.recoveryReviewCount)
                     .tag(ActivityFilter.recovery)
+                Label(ActivityFilter.emptied.title, systemImage: ActivityFilter.emptied.symbolName)
+                    .badge(model.emptiedFiles.files.count)
+                    .tag(ActivityFilter.emptied)
             }
             Section("History") {
                 ForEach(ActivityFilter.history) { item in
@@ -202,6 +210,8 @@ public struct ActivityView: View {
     @ViewBuilder private var content: some View {
         if filter == .recovery {
             RecoveryList(model: model, search: search)
+        } else if filter == .emptied {
+            EmptiedFilesList(model: model, search: search)
         } else if filter.showsEvents {
             EventLog(model: model, events: visibleEvents)
                 .overlay { if visibleEvents.isEmpty { emptyState } }
@@ -218,13 +228,15 @@ public struct ActivityView: View {
     }
 
     /// Reviewing what was found at setup ends here, without a trip back to Settings.
+    /// The text must be able to shrink. With `fixedSize`, its height at the narrowest width becomes the least height of the
+    /// whole window, which pushes this bar out of view.
     private var setupReviewBar: some View {
         HStack(spacing: 12) {
             Image(systemName: "flag").foregroundStyle(.tint).accessibilityHidden(true)
             Text(model.watchingFindings.isEmpty
                  ? "Auto-fix stays off until you review these files. Files listed here always need a manual Fix."
                  : "Some files are still being confirmed and may appear here within a minute. Files listed here always need a manual Fix.")
-                .font(.callout).fixedSize(horizontal: false, vertical: true)
+                .font(.callout)
             Spacer()
             Button("Mark Setup as Reviewed") { model.acknowledgeBaseline() }
                 .disabled(model.acknowledgingBaseline || model.isScanning)
@@ -261,7 +273,8 @@ public struct ActivityView: View {
             return "\(model.recoveryFiles.count) retained" + (review > 0 ? " · \(review) to review" : "")
         }
         if filter.showsEvents { return visibleEvents.count == 1 ? "1 event" : "\(visibleEvents.count) events" }
-        return visibleFindings.count == 1 ? "1 file" : "\(visibleFindings.count) files"
+        let files = filter == .emptied ? model.emptiedFiles.files.count : visibleFindings.count
+        return files == 1 ? "1 file" : "\(files) files"
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
@@ -289,7 +302,9 @@ public struct ActivityView: View {
     }
 
     @ViewBuilder private var inspector: some View {
-        if let id = model.activitySelection, model.findings.contains(where: { $0.id == id }) {
+        if filter == .emptied {
+            EmptiedFilesInfo()
+        } else if let id = model.activitySelection, model.findings.contains(where: { $0.id == id }) {
             FindingDetailView(model: model, findingID: id)
         } else {
             ContentUnavailableView("No File Selected", systemImage: "doc.text.magnifyingglass",

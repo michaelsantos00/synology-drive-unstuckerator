@@ -40,7 +40,7 @@ Final-name provider acknowledgment → arm 6-hour Undo retention
 ```
 
 Git permission recovery is a separate pipeline. It watches the classic Synology Drive
-`daemon.log`, recognizes repeated permission failures on exact Git object/pack paths, verifies
+`daemon.log`, recognizes repeated permission failures on exact Git object-store paths, verifies
 the file, records the original mode, grants owner write, waits for a post-grant Synology success,
 and restores the mode. It does not create `FindingSnapshot` rows or use the retry/Undo pipeline.
 
@@ -60,6 +60,36 @@ Durable GitRecovery record → 0444 → 0644
 Synology success for that path (or timeout/quit) → restore 0444
 ```
 
+Restoring files that are empty on this Mac is a third pipeline. It has its own store and never starts by itself.
+
+```
+Hourly search or Scan Now: files of 0 bytes in watched on-demand folders
+        │
+        ▼
+Synology's record of the same item (private clone): has a size and a hash, same date
+        │
+        ▼
+Still so after 60 seconds, and evaluate reports the item uploaded  →  listed in Activity
+        │
+        ▼
+Restore: contents from an identical file, the mounted share, or a chosen copy
+   stage outside CloudStorage → publish sibling → uploaded, same hash at Synology
+        │
+        ▼
+Clear the sibling, download it again, compare SHA-256 (up to three siblings)
+        │
+        ▼
+No app is writing to the file; the sibling, the file, and Synology's record are unchanged
+        │
+        ▼
+Set the empty file aside → sibling takes its name → Synology records the name
+        │
+        ▼
+No app can save to the old file anymore → delete it → result in Activity → forget the record
+```
+
+The last step also finishes or undoes a restore after a crash. It can run any number of times.
+
 ## Modules
 
 - `FileProvider/` parses NeXT-style `evaluate` text and the aggregate dump summary. The parser never repairs a file.
@@ -67,7 +97,9 @@ Synology success for that path (or timeout/quit) → restore 0444
 - `Monitoring/` owns FSEvents, a cancellable, batched recursive metadata walk, follow-up timers for files that are still too new, and the only production `Process` that may launch `fileproviderctl`.
 - `Persistence/` is a SwiftData repository. Finding identity tolerates about a second of modification-date rounding.
 - `Requeue/` plans an attempt, clones or copies, hashes, polls, finalizes, and stores the undo archive.
-- `GitRecovery/` tails and parses Synology's classic sync daemon log, validates Git object/pack paths and checksums, journals temporary permission changes, and restores the exact original mode. It has its own settings, journal folder, and UI scope; it never uses `FindingSnapshot`, `RequeueJournal`, or retry siblings.
+- `GitRecovery/` tails and parses Synology's classic sync daemon log, validates the paths and checksums of Git's read-only files, journals temporary permission changes, and restores the exact original mode. It has its own settings, journal folder, and UI scope; it never uses `FindingSnapshot`, `RequeueJournal`, or retry siblings. `GitFolderCoverage` tells whether Synology's classic engine syncs a chosen folder at all.
+- `Synology/` reads what Synology Drive has on record on this Mac, always from private clones of its SQLite files: the list of synced folders and, for on-demand folders, each file's size, date, and content hash.
+- `EmptiedFiles/` finds files that are empty here but not on the NAS, and restores them. `EmptiedFileService` is the actor that searches and queues, `EmptiedFileRestorer` does one restore and cleans up after it, `EmptiedFileStore` saves choices and the one restore in progress for every running copy of the app, and `EmptiedFileSystem` is everything it asks of macOS. Its records are separate from the upload repairs' so that an earlier build can still read those.
 
 `AutomaticRepairCoordinator` owns version dispatch and transient preflight cooldown policy. Durable operation records enforce committed ownership across launches. The session runs bounded follow-up for final filename acknowledgment even while new monitoring/repair dispatch is paused.
 
@@ -80,7 +112,7 @@ The UI reads snapshots from the repository. It does not parse `fileproviderctl` 
 Scenes:
 
 - `MenuBarExtra` (menu style): a native menu with the state, notices, up to five files that need attention, and Checking, Repairing, and Recent submenus with their counts, then Scan Now, Pause, Activity, Settings, and Quit. Each file is a submenu with its status and actions; Show Details opens it in Activity. Menus neither wrap nor truncate, so `MenuText` shortens long names and splits notices into lines. Clear History uses an app-modal alert, because the menu has no window for a sheet.
-- `Window` "Activity": a sidebar of queues, Recovery, and history; a sortable `Table` of files or an event log; and an inspector with the selected file's explanation, copies, recovery choices, history, and technical details. Search filters the current list.
+- `Window` "Activity": a sidebar of queues, Retained Files, Empty on This Mac, and history; a sortable `Table` of files or an event log; and an inspector with the selected file's explanation, copies, recovery choices, history, and technical details. Search filters the current list.
 - `Window` "Welcome": first-run setup. It opens when no folder is configured after launch, and when the app is opened again while it runs without a folder.
 - `Settings`: General, Folders (a list with + and −, drag to add, and a per-folder editor), Git Sync (a separate opt-in scope and recovery status), and Diagnostics.
 
@@ -92,4 +124,4 @@ Each check records whether it wrote to the store, and the UI refreshes only when
 
 ## Tests
 
-`swift test` covers the parser against a captured `evaluate` transcript, confirmation (including "do not demote an actionable finding"), the planner, the executor with a fake command runner, the finalizer, and the undo archive. Git recovery tests use temporary Git object/pack files and synthetic daemon logs: permission transactions, checksum rejection, timeout restoration, launch recovery, and log rotation-adjacent parsing. Tests do not talk to a live File Provider or Synology Drive.
+`swift test` covers the parser against a captured `evaluate` transcript, confirmation (including "do not demote an actionable finding"), the planner, the executor with a fake command runner, the finalizer, and the undo archive. Git recovery tests use temporary Git object-store files and synthetic daemon logs: permission transactions, checksum rejection, timeout restoration, launch recovery, and log rotation-adjacent parsing. Restore tests run against `SynologyStandIn`: real files in a temporary folder, SQLite files laid out like Synology's, and a File Provider that follows files by inode and can have the wrong size on record. Tests do not talk to a live File Provider or Synology Drive.

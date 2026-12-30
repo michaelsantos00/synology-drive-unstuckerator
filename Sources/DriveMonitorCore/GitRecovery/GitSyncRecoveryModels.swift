@@ -6,7 +6,8 @@ public struct GitSyncRecoverySettings: Codable, Equatable, Sendable {
     public var isEnabled: Bool
     /// Recursively includes repositories created under these folders in the future.
     public var roots: [String]
-    /// Individually selected working directories. Each covers its own object store only.
+    /// Individually selected working directories. Each covers the stores in its own `.git` folder,
+    /// which include its submodules but not other repositories nested in the working directory.
     public var repositories: [String]
 
     public init(isEnabled: Bool = false, roots: [String] = [], repositories: [String] = []) {
@@ -34,10 +35,9 @@ public struct GitSyncRecoverySettings: Codable, Equatable, Sendable {
 
     func root(forGitFile path: String) -> String? {
         // A selected repository can itself contain other working trees. Match the owner of
-        // the innermost .git/objects store before falling back to recursive folder coverage.
-        if !repositories.isEmpty, let store = path.range(of: "/.git/objects/", options: .backwards) {
-            let repository = String(path[..<store.lowerBound])
-            if repositories.contains(repository) { return repository }
+        // the innermost .git folder before falling back to recursive folder coverage.
+        if let repository = GitSyncFile.store(for: path)?.repository, repositories.contains(repository) {
+            return repository
         }
         return coveringFolder(for: path)
     }

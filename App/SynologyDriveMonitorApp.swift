@@ -20,8 +20,8 @@ public struct SynologyDriveMonitorApp: App {
         if case .failure(let error) = initialization { model.lastErrorText = "Local recovery storage could not be opened: \(error.localizedDescription)" }
         AppDelegate.onReopen = { [weak model] in model?.handleReopen() }
         AppDelegate.onTerminate = { [session] in await session?.shutdown() }
-        FindingNotifier.install { [weak model] findingID in
-            model?.showActivity(selecting: findingID, filter: findingID == nil ? .all : nil)
+        FindingNotifier.install { [weak model] findingID, list in
+            model?.showActivity(selecting: findingID, filter: list ?? (findingID == nil ? .all : nil))
         }
         Task { @MainActor in
             await session?.attach(model)

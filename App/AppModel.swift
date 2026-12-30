@@ -46,6 +46,11 @@ public struct MonitorCallbacks {
     public var addGitRecoveryFolders: (([URL], Bool) async throws -> (GitSyncRecoverySnapshot, GitFolderAddition))?
     public var removeGitRecoveryRoot: ((String) async throws -> GitSyncRecoverySnapshot)?
     public var removeGitRecoveryRepository: ((String) async throws -> GitSyncRecoverySnapshot)?
+    public var gitFolderCoverage: (([String]) async -> [String: GitFolderCoverage])?
+    /// Files that are empty on this Mac but not on the NAS. Progress arrives through `applyEmptiedFiles`.
+    public var restoreEmptiedFiles: (([String], URL?) async -> Void)?
+    public var cancelEmptiedFileRestores: (([String]?) async -> Void)?
+    public var setEmptiedFilesIgnored: ((Bool, [String]) async throws -> Void)?
     public init() {}
 }
 
@@ -131,6 +136,14 @@ public final class AppModel {
     public private(set) var gitRecovery = GitSyncRecoverySnapshot()
     public private(set) var savingGitRecovery = false
     public private(set) var gitFolderAddition: GitFolderAddition?
+    public private(set) var gitFolderCoverage: [String: GitFolderCoverage] = [:]
+    public private(set) var emptiedFiles = EmptiedFilesSnapshot()
+    /// What was restored since the last notification about it.
+    @ObservationIgnored private var restoredSummaries: [String] = []
+    /// Replaced in tests: real notifications need the packaged app.
+    @ObservationIgnored var notifyAboutEmptiedFiles: (_ title: String, _ body: String) -> Void = {
+        FindingNotifier.notify(title: $0, body: $1, findingID: nil, list: .emptied)
+    }
     @ObservationIgnored private var gitRecoveryRevision = 0
     @ObservationIgnored private var gitSaveError: String?
 
@@ -251,14 +264,14 @@ public final class AppModel {
         switch status {
         case .scanning: return "Scanning…"
         case .requeueing:
-            let count = queueFindings(.repairing).count
-            return count > 1 ? "Repairing \(count) files" : "Repairing a file"
+            let repairs = queueFindings(.repairing).count, count = repairs + emptiedFiles.files.count - emptiedFilesToReview
+            let verb = repairs > 0 ? "Repairing" : "Restoring"
+            return count > 1 ? "\(verb) \(count) files" : "\(verb) a file"
         case .paused: return "Monitoring paused"
         case .synologyUnavailable: return "Waiting for folder access"
         case .compatibilityError: return callbacks.scan == nil ? "Monitoring isn’t connected" : "Synology status can’t be read safely"
         case .needsAttention:
-            let count = attentionFindings.count
-            return count == 1 ? "1 file needs attention" : "\(count) files need attention"
+            return badgeCount == 1 ? "1 file needs attention" : "\(badgeCount) files need attention"
         case .healthy: return lastScanDate == nil ? "Not checked yet" : "No stuck uploads found"
         }
     }
@@ -296,7 +309,12 @@ public final class AppModel {
     public var discoveredFindings: [FindingSnapshot] { discoveredSnapshot }
     public var recentFindings: [FindingSnapshot] { queueSnapshots[.recent] ?? [] }
     public func queueFindings(_ queue: FindingQueue) -> [FindingSnapshot] { queueSnapshots[queue] ?? [] }
-    public var badgeCount: Int { attentionFindings.count }
+    /// Files waiting for a decision, in either list.
+    public var badgeCount: Int { attentionFindings.count + emptiedFilesToReview }
+    /// Empty files no restore is running for or will get to on its own. When none is running, the waiting ones are held up by the last one.
+    public var emptiedFilesToReview: Int {
+        emptiedFiles.activeID == nil ? emptiedFiles.files.count : emptiedFiles.files.count { !emptiedFiles.isRestoring($0.id) }
+    }
     public var rootAvailabilityText: String? {
         let names = watchedRoots.filter { $0.enabled && unavailableRootIDs.contains($0.id) }.map(\.displayName)
         return names.isEmpty ? nil : "Waiting for folder access: " + names.joined(separator: ", ") + ". Monitoring will retry automatically."
@@ -602,6 +620,17 @@ public final class AppModel {
 
     func dismissGitFolderAddition() { gitFolderAddition = nil }
 
+    /// Settings calls this whenever it shows the folders or they change. A call for an older list ends up cancelled.
+    func refreshGitFolderCoverage() async {
+        let coverage = await gitFolderCoverage(of: gitRecovery.settings.roots + gitRecovery.settings.repositories)
+        if !Task.isCancelled { gitFolderCoverage = coverage }
+    }
+
+    func gitFolderCoverage(of paths: [String]) async -> [String: GitFolderCoverage] {
+        guard !paths.isEmpty, let load = callbacks.gitFolderCoverage else { return [:] }
+        return await load(paths)
+    }
+
     public func setGitRecoveryEnabled(_ enabled: Bool) {
         guard let run = callbacks.setGitRecoveryEnabled else { return }
         runGitRecovery { try await run(enabled) }
@@ -659,6 +688,47 @@ public final class AppModel {
             }
             savingGitRecovery = false
             completion(outcome)
+        }
+    }
+
+    // MARK: - Empty files
+
+    public func applyEmptiedFiles(_ snapshot: EmptiedFilesSnapshot) {
+        emptiedFiles = snapshot
+        refreshStatus()
+        // Restoring several files ends in one notification, not one for each.
+        guard snapshot.activeID == nil, snapshot.queued.isEmpty, let last = restoredSummaries.last else { return }
+        if desktopNotificationsEnabled {
+            notifyAboutEmptiedFiles("Restore finished", restoredSummaries.count == 1 ? last : "Restored \(restoredSummaries.count) files.")
+        }
+        restoredSummaries = []
+    }
+
+    public func applyEmptiedFilesActivity(_ event: ActivityEvent) {
+        applyEventUpdate([event])
+        if event.kind == .recovery { restoredSummaries.append(event.summary) }
+        else if desktopNotificationsEnabled {
+            let title = switch event.kind {
+            case .findingConfirmed: "Empty on this Mac"
+            case .findingDetected: "A file needs a look"
+            default: "Restore stopped"
+            }
+            notifyAboutEmptiedFiles(title, event.summary)
+        }
+    }
+
+    /// Restores files one at a time. `source` is a copy chosen for a single file.
+    public func restoreEmptiedFiles(_ ids: [String], from source: URL? = nil) {
+        Task { await callbacks.restoreEmptiedFiles?(ids, source) }
+    }
+
+    public func cancelEmptiedFileRestores(_ ids: [String]? = nil) {
+        Task { await callbacks.cancelEmptiedFileRestores?(ids) }
+    }
+
+    public func setEmptiedFilesIgnored(_ isIgnored: Bool, ids: [String]) {
+        Task {
+            do { try await callbacks.setEmptiedFilesIgnored?(isIgnored, ids) } catch { lastErrorText = error.localizedDescription }
         }
     }
 
@@ -1366,12 +1436,12 @@ public final class AppModel {
 
     private func refreshStatus() {
         if isScanning { status = .scanning; return }
-        if findings.contains(where: { $0.disposition == .requeuePreparing || $0.disposition == .requeueUploading }) {
+        if emptiedFiles.activeID != nil || findings.contains(where: { $0.disposition == .requeuePreparing || $0.disposition == .requeueUploading }) {
             status = .requeueing
         } else if isPaused { status = .paused }
         else if rootAvailabilityText != nil { status = .synologyUnavailable }
         else if findings.contains(where: { $0.disposition == .compatibilityBlocked }) || callbacks.scan == nil { status = .compatibilityError }
-        else { status = attentionFindings.isEmpty ? .healthy : .needsAttention }
+        else { status = badgeCount == 0 ? .healthy : .needsAttention }
     }
 
     private func append(_ kind: ActivityKind, _ summary: String, findingID: UUID? = nil, details: String? = nil, result: String? = nil) {

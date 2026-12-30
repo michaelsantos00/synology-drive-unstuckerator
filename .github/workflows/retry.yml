@@ -1,0 +1,35 @@
+name: Retry tests that got no Mac
+
+# When GitHub has no free Mac for a job, it gives up after 15 minutes, and the run counts as failed although nothing was tested.
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    # One job does all retries: GitHub may not tell this workflow about runs that it started itself.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+    steps:
+      - name: Run the tests again until they get a Mac, for about two hours
+        run: |
+          for retry in {1..8}; do
+            # A job that got a Mac has steps, and its result stands.
+            [ "$(gh api "$RUN/jobs" --jq '[.jobs[].steps[]?] | length')" = 0 ] || exit 0
+            gh api -X POST "$RUN/rerun"
+            result=
+            until [ -n "$result" ]; do
+              sleep 60
+              result=$(gh api "$RUN" --jq '.conclusion // ""') || true
+            done
+            # Someone may have canceled it.
+            [ "$result" = failure ] || exit 0
+          done

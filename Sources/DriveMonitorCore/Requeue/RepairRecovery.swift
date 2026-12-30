@@ -3,6 +3,10 @@ import Foundation
 public enum RecoveryChoice: Equatable, Sendable {
     case keepCurrentOriginal
     case restoreArchivedOriginal
+    /// The original is gone from its path: the verified repair copy takes its name.
+    case useRepairCopy
+    /// The original was moved or deleted on purpose: nothing goes back to its path.
+    case closeWithoutOriginal
 }
 
 /// Explicit recovery choices preserve every retained payload and release ownership durably.
@@ -78,7 +82,9 @@ public struct RepairRecovery: Sendable {
         try operations.save(record)
     }
 
-    public func resolve(_ finding: FindingSnapshot, choice: RecoveryChoice) async throws -> FindingSnapshot {
+    /// Returns the row to show: a new observation of the file at the path, this row closed as history, or this row
+    /// unchanged when only a stopped attempt was closed. `watchedRoot` is the watched folder the file belongs to.
+    public func resolve(_ finding: FindingSnapshot, choice: RecoveryChoice, watchedRoot: String? = nil) async throws -> FindingSnapshot {
         try await access.withAccess(to: finding.canonicalPath) {
             let original = URL(fileURLWithPath: finding.canonicalPath)
             let records = try operations.records()
@@ -114,8 +120,9 @@ public struct RepairRecovery: Sendable {
             guard !records.contains(where: { $0.id != record.id && $0.source.canonicalPath == finding.canonicalPath && $0.requiresRecovery }) else {
                 throw MonitoringError.blocked(reason: "Another unresolved operation owns this path. Review that operation first.")
             }
-            let archiveToRestore: UndoRecord?
-            if choice == .restoreArchivedOriginal {
+            var archiveToRestore: UndoRecord?
+            switch choice {
+            case .restoreArchivedOriginal:
                 guard !(try FileIntegrity.identity(original)).exists,
                       let archiveID = record.archiveID,
                       let archive = UndoArchive.records(in: undoRoot).first(where: { $0.id == archiveID && $0.operationID == record.id }),
@@ -124,11 +131,22 @@ public struct RepairRecovery: Sendable {
                     throw MonitoringError.blocked(reason: "A verified archive and an empty original path are required. Reveal the files to review them manually.")
                 }
                 archiveToRestore = archive
-            } else {
+            case .keepCurrentOriginal:
                 guard (try FileIntegrity.identity(original)).exists else {
-                    throw MonitoringError.blocked(reason: "The original path is empty. Restore the archived original or choose a file in Finder before resuming monitoring.")
+                    throw MonitoringError.blocked(reason: "The original path is empty. Restore the archived original, use the repair copy, or close the repair.")
                 }
-                archiveToRestore = nil
+            case .useRepairCopy:
+                guard try Self.isVerifiedCopy(record, original: original) else {
+                    throw MonitoringError.blocked(reason: "The repair copy can take the original’s name only while that path is empty and the copy still matches the original’s recorded contents.")
+                }
+            case .closeWithoutOriginal:
+                // An offline folder makes every file look moved.
+                guard watchedRoot.map({ FileManager.default.fileExists(atPath: $0) }) ?? true else {
+                    throw MonitoringError.blocked(reason: "The watched folder is unavailable, so the original may still be there. Try again when the folder is back.")
+                }
+                guard !(try FileIntegrity.identity(original)).exists else {
+                    throw MonitoringError.blocked(reason: "A file is at the original path again. Choose Keep Current Original.")
+                }
             }
             // An inapplicable choice above changes neither the phase nor Check upload eligibility.
             record.phase = .recoveryRequired
@@ -139,18 +157,37 @@ public struct RepairRecovery: Sendable {
             } else {
                 try operations.save(record)
             }
+            if choice == .useRepairCopy, let path = record.publishedPath {
+                let copy = URL(fileURLWithPath: path)
+                record = try FileIntegrity.coordinated(original: original, retry: copy) { _, _ in
+                    guard try Self.isVerifiedCopy(record, original: original) else { throw RetryFinalizerError.unreadable(copy.path) }
+                    // Auto-fix tells by this that the file was already repaired once. Its date can have changed since it was copied.
+                    // Saved before the move, because after a crash right behind it nothing else would say so.
+                    var placing = record
+                    placing.retryIdentity = try FileIntegrity.identity(copy)
+                    try operations.save(placing)
+                    try FileIntegrity.moveExclusively(copy, original)
+                    guard try FileIntegrity.sha256(original) == record.sourceSHA256 else { throw RetryFinalizerError.unreadable(original.path) }
+                    return placing
+                }
+            }
             let paths = Set([record.publishedPath, record.stagedPath].compactMap { $0 })
             for path in paths where path != original.path {
                 let retained = URL(fileURLWithPath: path)
                 guard FileManager.default.fileExists(atPath: retained.path) else { continue }
                 try FileIntegrity.coordinated(original: original, retry: retained) { original, retained in
-                    guard (try FileIntegrity.identity(original)).exists else { throw RetryFinalizerError.unreadable(original.path) }
+                    guard (try FileIntegrity.identity(original)).exists == (choice != .closeWithoutOriginal) else {
+                        throw RetryFinalizerError.unreadable(original.path)
+                    }
                     _ = try UndoArchive.store(file: retained, findingID: nil, root: undoRoot, operationID: record.id)
                 }
             }
+            if choice == .closeWithoutOriginal { return try closeWithoutOriginal(record, row: finding) }
             // The user's current original remains in place; pending retry/staging payloads are now in recovery storage.
             record.phase = .ignored; record.updatedAt = Date()
-            record.message = "Recovery reviewed. The current original was kept, retained copies were archived, and monitoring can continue."
+            record.message = choice == .useRepairCopy
+                ? "Recovery reviewed. The repair copy took the original’s name, other retained copies were archived, and monitoring can continue."
+                : "Recovery reviewed. The current original was kept, retained copies were archived, and monitoring can continue."
             let closed = FindingRequeue.snapshot(for: record, fallback: finding)
             record.finding = closed
             let current = try FileIntegrity.sourceVersion(original)
@@ -164,5 +201,34 @@ public struct RepairRecovery: Sendable {
             try operations.save(record)
             return result
         }
+    }
+
+    /// Whether the published copy can stand in for the original: nothing is at the original path, and the copy's bytes
+    /// are the ones the original had when the repair started. A folder or link at either path throws.
+    private static func isVerifiedCopy(_ record: RequeueJournal, original: URL) throws -> Bool {
+        guard let digest = record.sourceSHA256, record.retrySHA256 == digest,
+              let path = record.publishedPath, path != original.path else { return false }
+        let copy = URL(fileURLWithPath: path)
+        return try !FileIntegrity.identity(original).exists && FileIntegrity.identity(copy).exists
+            && FileIntegrity.sha256(copy) == digest
+    }
+
+    /// The row becomes "Moved or deleted" history, as an ordinary row does when its file is gone.
+    private func closeWithoutOriginal(_ reviewed: RequeueJournal, row: FindingSnapshot) throws -> FindingSnapshot {
+        var record = reviewed
+        record.phase = .ignored; record.updatedAt = Date()
+        record.message = "The original is no longer at its path. The repair was closed, and any copies it left were moved to Retained Files."
+        // Detached, so relaunch never puts the repair's row back over this one.
+        record.finding = nil
+        try operations.save(record)
+        var closed = row
+        closed.disposition = .sourceChanged
+        closed.providerState = MonitoringEngine.movedOrDeletedState
+        closed.eligibilityBlockReason = record.message
+        closed.lastCheckedAt = record.updatedAt
+        // Monitoring reuses this row if the same file comes back, so it must not carry the closed repair's evidence.
+        closed.retryPath = nil
+        closed.attemptCount = 0; closed.confirmationCount = 0; closed.lastConfirmedAt = nil
+        return closed
     }
 }

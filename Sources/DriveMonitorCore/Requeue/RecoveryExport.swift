@@ -31,11 +31,15 @@ public enum RecoveryExport {
         await progress(0, original.fileSize)
         while true {
             try Task.checkCancellation()
-            let data = try input.read(upToCount: 4 * 1024 * 1024) ?? Data()
-            if data.isEmpty { break }
-            try output.write(contentsOf: data)
-            digest.update(data: data)
-            copied += Int64(data.count)
+            // A pool for every block, as in FileIntegrity.sha256.
+            let count = try autoreleasepool {
+                let data = try input.read(upToCount: 4 * 1024 * 1024) ?? Data()
+                try output.write(contentsOf: data)
+                digest.update(data: data)
+                return Int64(data.count)
+            }
+            if count == 0 { break }
+            copied += count
             await progress(copied, original.fileSize)
         }
         try output.synchronize()

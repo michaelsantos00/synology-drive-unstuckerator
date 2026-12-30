@@ -37,9 +37,12 @@ public enum FileIntegrity {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty {
+        // Without a pool for every block, all of them stay in memory until the whole file is read.
+        while try autoreleasepool(invoking: {
+            guard let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty else { return false }
             hasher.update(data: data)
-        }
+            return true
+        }) {}
         var opened = stat()
         guard fstat(fd, &opened) == 0,
               UInt64(opened.st_ino) == before.inode, UInt64(opened.st_dev) == before.device,
@@ -63,6 +66,31 @@ public enum FileIntegrity {
         if source.deletingLastPathComponent() != destination.deletingLastPathComponent() {
             try DurableFile.synchronizeDirectory(destination.deletingLastPathComponent())
         }
+    }
+
+    enum Removal: Equatable, Sendable {
+        case removed
+        /// It isn't the file that was checked anymore.
+        case changed
+        /// An app can save to it, or macOS doesn't allow the deletion.
+        case kept
+    }
+
+    /// Deletes a file under file coordination, but only while it's exactly the one that was checked and no app can save to it.
+    /// Throws only when `isInUse` can't tell. That question belongs inside: an app that had its turn before this may have opened the file.
+    static func remove(_ url: URL, ifStill checked: RetryFileIdentity, isInUse: () throws -> Bool) throws -> Removal {
+        var result: Result<Removal, Error>?
+        // The accessor gets another location when the file was moved while this waited. Nothing may be deleted there.
+        NSFileCoordinator().coordinate(writingItemAt: url, options: .forDeleting, error: nil) { _ in
+            result = Result {
+                guard (try? identity(url)) == checked else { return .changed }
+                guard try !isInUse() else { return .kept }
+                // The answer can take seconds.
+                guard (try? identity(url)) == checked else { return .changed }
+                return unlink(url.path) == 0 ? .removed : .kept
+            }
+        }
+        return try result?.get() ?? .kept
     }
 
     /// All checks and moves stay inside the two coordinated accessors, without suspension.

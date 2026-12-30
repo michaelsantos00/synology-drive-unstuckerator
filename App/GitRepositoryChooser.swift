@@ -62,6 +62,7 @@ struct GitRepositoryChooser: View {
     let model: AppModel
     let close: () -> Void
     @State private var saveError: String?
+    @State private var coverage: GitFolderCoverage?
 
     var body: some View {
         let settings = model.gitRecovery.settings
@@ -70,6 +71,9 @@ struct GitRepositoryChooser: View {
             Text("Find Repositories").font(.title2.bold()).accessibilityAddTraits(.isHeader)
             Text("Paths are relative to \(search.folder.lastPathComponent). Only the repositories you select will be added.")
                 .foregroundStyle(.secondary)
+            if let problem = coverage?.problem {
+                GitCoverageWarning(text: "Git Sync can’t help in \(search.folder.lastPathComponent). \(problem)")
+            }
             switch search.phase {
             case .searching:
                 ProgressView("Searching \(search.folder.lastPathComponent)…")
@@ -83,7 +87,7 @@ struct GitRepositoryChooser: View {
                           systemImage: "exclamationmark.triangle")
                 }
                 if gitFiles > 0 {
-                    Label("Skipped \(gitFiles) unsupported .git pointer \(gitFiles == 1 ? "file" : "files"). Linked worktrees and some submodules use these files.",
+                    Label("Skipped \(gitFiles) .git pointer \(gitFiles == 1 ? "file" : "files"). Submodules and linked worktrees use these. Adding the main repository covers their objects.",
                           systemImage: "info.circle")
                 }
                 if search.entries.isEmpty {
@@ -121,6 +125,10 @@ struct GitRepositoryChooser: View {
         .disabled(model.savingGitRecovery)
         .interactiveDismissDisabled(model.savingGitRecovery)
         .task { await search.scan() }
+        .task {
+            let path = search.folder.standardizedFileURL.path
+            coverage = await model.gitFolderCoverage(of: [path])[path]
+        }
     }
 
     private func repositoryList(settings: GitSyncRecoverySettings) -> some View {
@@ -181,6 +189,8 @@ struct GitFolderAdditionView: View {
                 }
                 .labelStyle(.iconOnly).buttonStyle(.borderless).help("Dismiss")
             }
+            // "1 added" alone would read as if Git Sync worked there.
+            if let warning = addition.warning(coverage: model.gitFolderCoverage) { GitCoverageWarning(text: warning) }
             if addition.covered.count == 1, let (path, parent) = addition.covered.first {
                 coveredReason(path, parent)
             } else if !addition.covered.isEmpty {
@@ -202,5 +212,33 @@ struct GitFolderAdditionView: View {
         let name = model.pathText(path)
         let message = path == parent ? "\(name) is already included." : "\(name) is covered by \(model.pathText(parent))."
         return Text(verbatim: message).foregroundStyle(.secondary).textSelection(.enabled)
+    }
+}
+
+struct GitCoverageWarning: View {
+    let text: String
+
+    var body: some View {
+        Label { Text(verbatim: text) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+    }
+}
+
+extension GitFolderCoverage {
+    /// Why Git Sync can't help in the folder. Nil when it can, or when that isn't known.
+    var problem: String? {
+        switch self {
+        case .onDemand: "Synology Drive syncs this folder on demand."
+        case .notSynced: "Synology Drive isn’t syncing this folder on this Mac."
+        case .synced, .unknown: nil
+        }
+    }
+}
+
+extension GitFolderAddition {
+    func warning(coverage: [String: GitFolderCoverage]) -> String? {
+        let affected = added.compactMap { path in coverage[path]?.problem.map { (path: path, problem: $0) } }
+        guard let first = affected.first else { return nil }
+        return affected.count == 1 ? "Git Sync can’t help in \(URL(fileURLWithPath: first.path).lastPathComponent). \(first.problem)"
+            : "Git Sync can’t help in \(affected.count) of these folders. The list above says why."
     }
 }

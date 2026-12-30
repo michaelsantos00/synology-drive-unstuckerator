@@ -18,7 +18,7 @@ File coordination protects against cooperating writers. Arbitrary processes that
 
 Operation records are independent of the findings store. Startup loads recovery evidence before attempting watched roots. Incomplete pre-publication and archive/rename phases become Recovery; the app does not automatically finish a rename simply because the original is absent. A complete published record can be verified again using Check upload.
 
-Recovery Details offers two explicit choices: keep the current original, or restore the verified archived original to an empty path. Remaining retry/staged payloads are moved into retained recovery storage, never deleted; completion of the user's choice releases operation ownership and creates a fresh observing row with no retry path. The closed operation keeps the old evidence, so the same unchanged file can be confirmed and repaired again. A changed-occupant Undo refusal performs no moves and leaves the completed operation and original expiry intact. Unknown/corrupt journal files remain visible in Recovery and block mutations, while readable history and monitoring continue.
+Recovery Details offers explicit choices for what is at the original path now. With a file there: keep the current original. With an empty path: restore the verified archived original, give the verified repair copy the original's name, or close the repair because the original was moved or deleted. Remaining retry/staged payloads are moved into retained recovery storage, never deleted; completion of the user's choice releases operation ownership. A choice that leaves a file at the path creates a fresh observing row with no retry path. Closing without the original turns the row into Moved or deleted history, and the operation keeps no copy of it, so relaunch cannot bring it back. The closed operation keeps the old evidence, so the same unchanged file can be confirmed and repaired again. A changed-occupant Undo refusal performs no moves and leaves the completed operation and original expiry intact. Unknown/corrupt journal files remain visible in Recovery and block mutations, while readable history and monitoring continue.
 
 Older pending retries lack digests and acknowledgements bound to a version. They go to Recovery without publishing another copy. Legacy Undo manifests are retained but cannot automatically displace an occupied path. Legacy Fixed rows with distinct original/retry paths are migrated to Recovery. Existing valid completed records and recovery/Undo finding IDs survive Clear history.
 
@@ -109,4 +109,58 @@ Third round, from three independent reviews (functionality, efficiency, effectiv
 - Round-5 review found and fixed: on a row whose later repair succeeded, a staged copy left by an earlier stopped attempt made the inspector offer Keep Current Original, which closed the successful repair and removed its Undo. The inspector now offers only Retain Staged Copy and Close… for that copy, and recovery refuses to resolve a completed or closed operation.
 - Path redaction was not saved across launches; the disk warning could not be set below 100 GiB; the Undo wording changed while another repair ran; Retained Files search ignored unreadable operation records; the menu rows' status icons were read aloud by name; Found at Setup could only be marked reviewed from Settings; and Welcome's Settings button opened the wrong tab.
 
-Left as is, by policy: a timed-out `fileproviderctl` or `lsof` child keeps its slot until it exits and is not signaled. With waiting admission, other checks are delayed rather than failed, but four hung children still hold every slot.
+## Files that turn up empty
+
+A project on an on-demand folder had 27 files of 0 bytes whose NAS copies were intact. What was found on a live system, on December 30:
+
+- For each of them macOS's File Provider had a size of 0 on record, while Synology's record had the right size and hash. The bytes were lost only when macOS cleared the file and downloaded it again. Low disk space probably made macOS clear them, but the wrong size is what emptied them.
+- Downloading them again left them empty (4 files tried). Writing the contents back into the same item did not last: files looped between uploading and downloading, or failed with `-2005`.
+- A new item with the same contents, swapped in for the old one, lasted. All 27 files were restored this way and are identical to the NAS copies by SHA-256.
+- A new item's record can be wrong too. It happened to a few of this app's own repaired files, and to none of about 22 copies made by hand. Neither `evaluate` nor the size on disk shows it, which is why a restore clears its copy and downloads it again before the swap.
+- Files that still have their contents can have the wrong size on record. The app cannot see this: only macOS's own File Provider database shows it, and reading that needs Full Disk Access.
+
+Verified live, read-only: the search went through three on-demand folders with about 3 million files and listed two, both empty here with contents on record at Synology. It took 0.7 to 61 seconds a folder. An app without Full Disk Access can read Synology's records. Asking under file coordination to delete an online-only file does not download it (one file tried, not deleted), so removing a cleared copy stays quick.
+
+Not verified live: `EmptiedFileRestorer` itself. Its steps match the ones done by hand, and its tests run against a stand-in, but the wrong size cannot be produced on demand. Renaming or removing a file while macOS has it cleared was not tried either; that happens only when a restore is canceled during its last check.
+
+An ordinary repair does not clear and download its copy, so it can still leave a file with the wrong size on record. If macOS later empties that file, it is found and offered for restore.
+
+A first review found, before the first release:
+
+- Cleanup told its own copy by size and date. An edit that kept both would have been deleted, and after a crash an edited or shortened copy could have taken the file's place while the checked contents were thrown away. A copy is now deleted or placed only after its contents were compared again.
+- The last look at Synology's record came before the question whether an app is writing to the file. A version saved on the NAS in between would have been replaced. It now comes last.
+- The clearing at the end, for files that were online-only before, did not make sure that the file was still the restored one.
+- One folder without permission inside a watched one counted as checked, and Ignore choices in it were forgotten.
+- After Use Repair Copy, auto-fix could repair the same file again if the copy's date had changed since it was made.
+- Found while fixing these: a recovery that was interrupted itself could have deleted the file it had just put back; what an app saved to the old file right after the swap was deleted; a missing parent folder, or contents that were changed before the record of a finished recovery could be removed, blocked every further restore; and nothing said that an interrupted restore could not be finished.
+
+A second review found that the fixes for the first and the fifth of these were incomplete, and three more problems:
+
+- Between the comparison and the deletion of a copy, an app could still put its own file at that path, or have the copy open and save to it. The deletion now looks once more, under file coordination, whether it is exactly the file that was checked, and a copy that is open for writing stays.
+- The old, empty file was deleted while an app could still have it open. Anything saved to it later was lost. It is now kept until no app has it open for writing.
+- When cleaning up was interrupted right after it moved such saved work beside the file, nothing told the user about it. The place is now on record first, and results are told before the record is removed.
+- Finishing an interrupted restore did not take the per-path lease, so it could run beside an upload repair of the same file.
+- A crash right after Use Repair Copy moved the copy left auto-fix without its identity. That is now saved before the move.
+- Found while fixing these: a second running copy of the app could overwrite the restore record or clean up after a restore the first was still working on, and the menu said "No stuck uploads found" while files waited for a restore that could not be finished.
+
+A third review found that one of these fixes was still incomplete, and two more problems:
+
+- Whether an app has a copy open was asked before the deletion waited for its turn. An app that coordinates its work with others and went first could open the copy in between, and whatever it saved after that was lost. It is now asked when it is the deletion's turn.
+- After a crash between the two moves of the swap, the restored contents got the file's name back even when Synology's record already showed a newer version under it. They would have replaced that version on the NAS. They now stay beside it.
+- When a result could not be saved in Activity, as on a full disk, the restore's record was removed all the same. Then nothing said anymore where an app's saved work had been put. The record now stays until the result is saved.
+- Found while fixing these: a copy that was moved during its upload, for example because its folder was renamed, stayed there without a word; and a restore gave up when the Mac woke from sleep, because its time limits were dates.
+
+A fourth review found that two of these fixes were incomplete:
+
+- A newer version on the NAS was not recognized when it was empty. The restored contents still took the name of a file someone had emptied on purpose. Any other version now keeps it.
+- When a copy had been moved and another file had its old name by then, only that file was reported, not where the copy is. Both are now reported.
+
+A fifth review found one gap left in the second of these. For a file in a folder this app has no permission for, macOS does not say where it is, and the app took that for a deleted one. Such a copy is now reported as well, without its folder. A cleanup during which the synced folder goes missing now waits for it, because macOS cannot be asked about the copy then either.
+
+Found afterwards, in macOS's resource reports about the installed version: comparing or exporting a file kept all of its contents in memory, so a repair or restore needed as much memory as the file is large. Each block is now released before the next one is read.
+
+The tests were checked by removing one safety check at a time. One of 173 removals stays unnoticed. It needs an edit in the middle of a read.
+
+## Left as is, by policy
+
+A timed-out `fileproviderctl` or `lsof` child keeps its slot until it exits and is not signaled. With waiting admission, other checks are delayed rather than failed, but four hung children still hold every slot.
