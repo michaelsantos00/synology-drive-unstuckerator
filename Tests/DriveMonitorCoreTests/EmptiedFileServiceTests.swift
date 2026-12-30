@@ -613,12 +613,12 @@ import Testing
     }
 
     /// Between the two, a crash would lose the result.
-    @Test(arguments: [false, true]) func tellsTheResultBeforeItForgetsTheRestore(wasInterrupted: Bool) async throws {
+    @Test(arguments: [false, true]) func savesTheResultBeforeItForgetsTheRestore(wasInterrupted: Bool) async throws {
         let fixture = try await Fixture(); defer { fixture.drive.remove() }
         try fixture.drive.addEmptiedFile("Reel.mov", "footage")
         let id = try #require(await fixture.find().files.first?.id), store = fixture.store
         let wasOnRecord = Mutex<[Bool]>([])
-        await fixture.service.setHandlers(onActivity: { _ in wasOnRecord.withLock { $0.append(store.state.active != nil) } })
+        await fixture.service.setHandlers(saveActivity: { _ in wasOnRecord.withLock { $0.append(store.state.active != nil) } })
         if wasInterrupted {
             try fixture.interruptRestore(of: "Reel.mov")
             await fixture.service.check()
@@ -628,6 +628,107 @@ import Testing
         }
         #expect(wasOnRecord.withLock { $0 } == [true])
         #expect(store.state.active == nil)
+    }
+
+    /// Shows and saves events like the app does. The disk can be full, which is also when macOS clears files.
+    private final class History: Sendable {
+        let isFull: Mutex<Bool>
+        private let events = Mutex<(shown: [String], saved: [String])>(([], []))
+
+        init(isFull: Bool) { self.isFull = Mutex(isFull) }
+        var shown: [String] { events.withLock { $0.shown } }
+        var saved: [String] { events.withLock { $0.saved } }
+        static let failure = CocoaError(.fileWriteOutOfSpace)
+
+        func connect(to service: EmptiedFileService) async {
+            await service.setHandlers(onActivity: { [self] event in events.withLock { $0.shown.append(event.summary) } }, saveActivity: { [self] event in
+                guard !isFull.withLock({ $0 }) else { throw Self.failure }
+                events.withLock { $0.saved.append(event.summary) }
+            })
+        }
+    }
+
+    /// Without its record, nothing would say anymore what happened to the file, or where something is that the user has to look at.
+    @Test(arguments: [false, true]) func keepsARestoreOnRecordUntilTheHistoryHasItsResult(isBack: Bool) async throws {
+        let fixture = try await Fixture(); defer { fixture.drive.remove() }
+        try fixture.drive.addEmptiedFile("Reel.mov", "footage")
+        try fixture.interruptRestore(of: "Reel.mov", originalSetAside: isBack)
+        let history = History(isFull: true)
+        await history.connect(to: fixture.service)
+        let result = isBack ? "Finished restoring “Reel.mov” after an interruption." : "An interrupted restore of “Reel.mov” was undone."
+        let problem = isBack ? "“Reel.mov” is restored, but the cleanup isn’t finished yet." : "The restore of “Reel.mov” couldn’t be finished yet."
+        for _ in 0..<3 {
+            await fixture.service.check()
+            #expect(await fixture.service.snapshot().unfinished == "\(problem) It’s tried again every minute. \(History.failure.localizedDescription)")
+            #expect(fixture.store.state.active != nil && history.saved.isEmpty)
+        }
+        // Each is shown once, and saved once that works.
+        #expect(history.shown == [result, problem])
+        history.isFull.withLock { $0 = false }
+        await fixture.service.check()
+        #expect(await fixture.service.snapshot().unfinished == nil && fixture.store.state.active == nil)
+        await fixture.service.check()
+        #expect(history.shown == [result, problem] && history.saved == [result, problem])
+    }
+
+    @Test func tellsTheResultAgainWhenTheAppQuitBeforeTheHistoryHadIt() async throws {
+        let fixture = try await Fixture(); defer { fixture.drive.remove() }
+        let url = try fixture.drive.addEmptiedFile("Reel.mov", "footage"), lost = History(isFull: true), history = History(isFull: false)
+        try Data("new work".utf8).write(to: try fixture.interruptRestore(of: "Reel.mov").setAsideURL)
+        await lost.connect(to: fixture.service)
+        await fixture.service.check()
+        await fixture.service.shutdown()
+        let next = try fixture.secondApp()
+        await history.connect(to: next.service)
+        await next.service.check()
+        #expect(history.saved == ["Finished restoring “Reel.mov” after an interruption.", "An app saved to “Reel.mov” during its restore."])
+        #expect(lost.saved.isEmpty && next.store.state.active == nil)
+        #expect(try String(contentsOf: url, encoding: .utf8) == "footage")
+    }
+
+    @Test func savesAnAnnouncementAsSoonAsThatWorks() async throws {
+        let fixture = try await Fixture(); defer { fixture.drive.remove() }
+        try fixture.drive.addEmptiedFile("Reel.mov", "footage")
+        let history = History(isFull: true)
+        await history.connect(to: fixture.service)
+        #expect(await fixture.find().files.count == 1)
+        let announcement = ["“Reel.mov” is empty on this Mac, but not on the NAS."]
+        #expect(history.shown == announcement && history.saved.isEmpty)
+        history.isFull.withLock { $0 = false }
+        for _ in 0..<2 { await fixture.service.check() }
+        #expect(history.shown == announcement && history.saved == announcement)
+    }
+
+    /// A check can still be saving an earlier event when a restore ends. Then both save it, and neither may drop what the other added.
+    @Test func losesNoEventWhenTwoAreSavedAtOnce() async throws {
+        let fixture = try await Fixture(); defer { fixture.drive.remove() }
+        try fixture.drive.addEmptiedFile("Reel.mov", "footage")
+        try FileManager.default.removeItem(at: fixture.drive.shared("Reel.mov"))
+        let service = fixture.service, calls = Mutex(0), saved = Mutex<[String]>([]), check = Mutex<Task<Void, Never>?>(nil)
+        let (checkGoesOn, release) = AsyncStream.makeStream(of: Void.self)
+        await service.setHandlers(saveActivity: { event in
+            switch calls.withLock({ $0 += 1; return $0 }) {
+            case 1: throw History.failure
+            case 2:
+                // The check tries the announcement again, and that takes long.
+                for await _ in checkGoesOn {}
+            case 4:
+                // Meanwhile the restore saved it too, and has come to its own event. That one fails after the check is through.
+                release.finish()
+                await check.withLock { $0 }?.value
+                throw History.failure
+            default: break
+            }
+            saved.withLock { $0.append(event.summary) }
+        })
+        let id = try #require(await fixture.find().files.first?.id)
+        check.withLock { $0 = Task { await service.check() } }
+        try await fixture.waitUntil { calls.withLock { $0 } == 2 }
+        await service.restore([id])
+        try await fixture.settle()
+        #expect(calls.withLock { $0 } == 4 && saved.withLock { Set($0) } == ["“Reel.mov” is empty on this Mac, but not on the NAS."])
+        await service.check()
+        #expect(calls.withLock { $0 } == 5 && saved.withLock { $0.last } == "“Reel.mov” couldn’t be restored.")
     }
 
     /// It's tried again every minute, for as long as that takes.

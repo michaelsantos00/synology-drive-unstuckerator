@@ -293,10 +293,10 @@ public final class MonitorSession {
                 onSnapshot: { [weak model] snapshot in
                     await MainActor.run { model?.applyEmptiedFiles(snapshot) }
                 },
-                onActivity: { [repository, weak model] event in
-                    try? await repository.append(event)
+                onActivity: { [weak model] event in
                     await MainActor.run { model?.applyEmptiedFilesActivity(event) }
-                }
+                },
+                saveActivity: { [repository] event in try await repository.append(event) }
             )
             await emptiedFiles.start()
         } else {

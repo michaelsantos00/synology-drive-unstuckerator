@@ -4,6 +4,7 @@ import Foundation
 public actor EmptiedFileService {
     public typealias SnapshotHandler = @Sendable (EmptiedFilesSnapshot) async -> Void
     public typealias ActivityHandler = @Sendable (ActivityEvent) async -> Void
+    public typealias HistoryHandler = @Sendable (ActivityEvent) async throws -> Void
 
     /// How long a file has to stay empty before it's reported, so a change on its way through isn't.
     static let settlingTime: TimeInterval = 60
@@ -45,11 +46,14 @@ public actor EmptiedFileService {
         var told: Set<Fact> = []
     }
     private var pending = Pending()
+    /// Events the history doesn't have yet. A restore stays on record until it has them.
+    private var unsaved: [ActivityEvent] = []
 
     private var loop: Task<Void, Never>?
     private var isShuttingDown = false
     private var onSnapshot: SnapshotHandler?
     private var onActivity: ActivityHandler?
+    private var saveActivity: HistoryHandler?
 
     public init(store: EmptiedFileStore, access: RepairAccess, catalog: SynologyCatalog, system: EmptiedFileSystem = .live(),
                 interval: Duration = .seconds(60), watchedFolders: @escaping @Sendable () async -> [String]?) {
@@ -62,9 +66,11 @@ public actor EmptiedFileService {
         restorer = EmptiedFileRestorer(catalog: catalog, store: store, system: system)
     }
 
-    public func setHandlers(onSnapshot: SnapshotHandler? = nil, onActivity: ActivityHandler? = nil) {
+    /// `onActivity` shows an event, once. `saveActivity` puts it into the history, and is called again with the same event until that works.
+    public func setHandlers(onSnapshot: SnapshotHandler? = nil, onActivity: ActivityHandler? = nil, saveActivity: HistoryHandler? = nil) {
         self.onSnapshot = onSnapshot
         self.onActivity = onActivity
+        self.saveActivity = saveActivity
     }
 
     public func start() {
@@ -113,6 +119,7 @@ public actor EmptiedFileService {
         }
         isChecking = true
         defer { isChecking = false }
+        try? await saveHistory()
         await settleUnfinished()
         // The others may have waited for that one.
         if store.state.active == nil { startWorker() }
@@ -362,7 +369,10 @@ public actor EmptiedFileService {
                 await tell(.isOpenElsewhere, .findingDetected, "An app still has the old, empty “\(name)” open.", details: "\(file.path)\n\(advice)")
                 return
             }
-            if let record { try store.finish(record) }
+            if let record {
+                try await saveHistory()
+                try store.finish(record)
+            }
             unfinished = nil
         } catch {
             let isBack = store.state.active?.phase == .placed
@@ -418,7 +428,18 @@ public actor EmptiedFileService {
     }
 
     private func emit(_ kind: ActivityKind, _ summary: String, details: String) async {
-        await onActivity?(ActivityEvent(id: UUID(), timestamp: system.now(), kind: kind, summary: summary, details: details))
+        let event = ActivityEvent(id: UUID(), timestamp: system.now(), kind: kind, summary: summary, details: details)
+        unsaved.append(event)
+        await onActivity?(event)
+        try? await saveHistory()
+    }
+
+    private func saveHistory() async throws {
+        for event in unsaved {
+            try await saveActivity?(event)
+            // Not the first one: another call may have saved some of them meanwhile.
+            unsaved.removeAll { $0.id == event.id }
+        }
     }
 
     private func emitSnapshot() async { await onSnapshot?(snapshot()) }
