@@ -516,8 +516,7 @@ import Testing
         let isDone = Mutex(false)
         let replace: @Sendable () -> Void = {
             guard !isDone.withLock({ done in defer { done = true }; return done }) else { return }
-            try? FileManager.default.moveItem(at: copy, to: drive.root.appendingPathComponent("Moved"))
-            try? Data("someone else’s".utf8).write(to: copy)
+            try? Data("someone else’s".utf8).write(to: copy, options: .atomic)
         }
         var system = drive.system
         if moment == .whileComparing {
@@ -642,18 +641,19 @@ import Testing
         try fixture.expectUntouched(file)
     }
 
-    enum Move: CaseIterable { case withItsFolder, alone, toTheTrash }
+    enum Move: CaseIterable { case withItsFolder, alone, withAnotherFileInItsPlace, toTheTrash }
 
-    /// Wherever it is now, it may be the user's. So it stays, and they learn about it unless they threw it away.
+    /// Wherever it is now, it may be the user's. So it stays, and they learn about it unless they threw it away. A file that has its old
+    /// name now is a second one they have to know about.
     @Test(arguments: Move.allCases) func saysWhereACopyIsThatWasMovedDuringTheUpload(_ move: Move) async throws {
         let fixture = try Fixture(); defer { fixture.drive.remove() }
-        let file = try fixture.file(), folder = fixture.url.deletingLastPathComponent(), copy = Mutex<URL?>(nil)
+        let file = try fixture.file(), folder = fixture.url.deletingLastPathComponent(), copy = Mutex<(oldPlace: URL, moved: URL)?>(nil)
         fixture.drive.beforeCheck = { drive, path in
             drive.beforeCheck = nil
             let original = URL(fileURLWithPath: path), target: URL
             switch move {
             case .withItsFolder: target = drive.folder.appendingPathComponent("Moved/\(original.lastPathComponent)")
-            case .alone: target = drive.folder.appendingPathComponent("Moved/Mine.mov")
+            case .alone, .withAnotherFileInItsPlace: target = drive.folder.appendingPathComponent("Moved/Mine.mov")
             case .toTheTrash: target = drive.root.appendingPathComponent(".Trash/\(original.lastPathComponent)")
             }
             if move == .withItsFolder {
@@ -662,14 +662,21 @@ import Testing
                 try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try FileManager.default.moveItem(at: original, to: target)
             }
-            copy.withLock { $0 = target }
+            if move == .withAnotherFileInItsPlace { try Data("someone else’s".utf8).write(to: original) }
+            copy.withLock { $0 = (original, target) }
         }
         await #expect(throws: EmptiedFileError.changed("The new copy was changed, moved, or removed while it was uploading, so the file wasn’t replaced.")) {
             try await fixture.restore(file)
         }
-        let moved = try #require(copy.withLock { $0 })
+        let (oldPlace, moved) = try #require(copy.withLock { $0 })
         #expect(try String(contentsOf: moved, encoding: .utf8) == fixture.contents)
-        #expect(fixture.notes == (move == .toTheTrash ? [] : [.copyMoved(moved.lastPathComponent, folder: "Moved")]))
+        #expect((try? String(contentsOf: oldPlace, encoding: .utf8)) == (move == .withAnotherFileInItsPlace ? "someone else’s" : nil))
+        let notes: [EmptiedFileNote] = switch move {
+        case .withItsFolder, .alone: [.copyMoved(moved.lastPathComponent, folder: "Moved")]
+        case .withAnotherFileInItsPlace: [.copyMoved(moved.lastPathComponent, folder: "Moved"), .copyLeftBehind(oldPlace.lastPathComponent)]
+        case .toTheTrash: []
+        }
+        #expect(fixture.notes == notes)
         #expect(LocalFileState((move == .withItsFolder ? moved.deletingLastPathComponent() : folder).appendingPathComponent("Reel.mov").path)?.inode == file.inode)
         #expect(fixture.store.state.active == nil && fixture.workFolders.isEmpty)
     }
@@ -795,12 +802,16 @@ import Testing
     }
 
     /// The user may have removed the original, or it was lost. The copy could be all that's left of it.
-    @Test func keepsTheCopyWhenTheOriginalIsInNeitherPlace() async throws {
+    @Test(arguments: [false, true]) func keepsTheCopyWhenTheOriginalIsInNeitherPlace(copyWasMoved: Bool) async throws {
         let fixture = try Fixture(); defer { fixture.drive.remove() }
         let record = try interrupted(fixture, phase: .placing, originalSetAside: true), copy = try #require(record.copy)
         try FileManager.default.removeItem(at: record.setAsideURL)
-        #expect(try await fixture.settle() == .undone([.copyLeftBehind(copy.name)]))
-        #expect(try fixture.copies == [fixture.contents])
+        let place = copyWasMoved ? copy.url.deletingLastPathComponent().appendingPathComponent("Mine.mov") : copy.url
+        if copyWasMoved { try FileManager.default.moveItem(at: copy.url, to: place) }
+        let note = copyWasMoved ? EmptiedFileNote.copyMoved("Mine.mov", folder: place.deletingLastPathComponent().lastPathComponent) : .copyLeftBehind(copy.name)
+        #expect(try await fixture.settle() == .undone([note]))
+        #expect(try String(contentsOf: place, encoding: .utf8) == fixture.contents)
+        #expect(try fixture.siblings == [place.lastPathComponent])
         #expect(fixture.workFolders.isEmpty)
     }
 

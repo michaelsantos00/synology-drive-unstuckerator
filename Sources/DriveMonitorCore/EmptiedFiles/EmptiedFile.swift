@@ -133,7 +133,7 @@ enum EmptiedFileNote: Hashable, Sendable {
 
     var text: String {
         switch self {
-        case .copyLeftBehind(let name): "The temporary copy “\(name)” was changed, is in use, or couldn’t be removed. Check it before you delete it."
+        case .copyLeftBehind(let name): "The temporary copy “\(name)” was changed or replaced, is in use, or couldn’t be removed. Check it before you delete it."
         case .copyMoved(let name, let folder): "The temporary copy is now “\(name)” in the folder “\(folder)”. Check it before you delete it."
         case .nameTaken(let name): "Another file or a newer version has its name now. The restored contents are beside it, in “\(name)”."
         case .savedMeanwhile(let name): "The restored file has the old contents. What the app saved is beside it, in “\(name)”."

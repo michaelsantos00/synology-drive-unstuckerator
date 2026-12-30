@@ -820,7 +820,7 @@ import Testing
         }
         let snapshot = try await fixture.settle()
         let copy = try #require(drive.names.first { $0.contains(".__requeued-") })
-        let note = "The temporary copy “\(copy)” was changed, is in use, or couldn’t be removed. Check it before you delete it."
+        let note = "The temporary copy “\(copy)” was changed or replaced, is in use, or couldn’t be removed. Check it before you delete it."
         let failure = "The new copy was changed, moved, or is open in an app, so the file wasn’t replaced."
         #expect(snapshot.failures == (isCanceled ? [:] : [id: "\(failure) \(note)"]))
         #expect(fixture.summaries.dropFirst() == (isCanceled ? [] : ["“Reel.mov” couldn’t be restored."]) + ["A temporary copy is still beside “Reel.mov”."])
