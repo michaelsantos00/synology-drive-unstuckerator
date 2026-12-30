@@ -161,6 +161,43 @@ import Testing
         #expect(AutomaticRepairCoordinator.hasOperation(for: result, in: try fixture.store.records()))
     }
 
+    @Test func autoFixKnowsAUsedRepairCopyEvenAfterACrashRightBehindItsMove() async throws {
+        let fixture = try RepairFixture(); defer { fixture.remove() }
+        let (record, _) = try await movedAway(fixture)
+        let copy = URL(fileURLWithPath: try #require(record.publishedPath)), finding = try #require(record.finding)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(120)], ofItemAtPath: copy.path)
+        let service = RepairRecovery(operations: fixture.store, access: RepairAccess(), undoRoot: fixture.undo)
+        // The move is refused, so the record is what a crash around it would leave.
+        #expect(chmod(fixture.root.path, 0o500) == 0)
+        await #expect(throws: (any Error).self) { try await service.resolve(finding, choice: .useRepairCopy) }
+        #expect(chmod(fixture.root.path, 0o700) == 0)
+        try FileIntegrity.moveExclusively(copy, fixture.original)
+        let next = try await service.resolve(finding, choice: .keepCurrentOriginal)
+        #expect(next.disposition == .observing)
+        #expect(AutomaticRepairCoordinator.hasOperation(for: next, in: try fixture.store.records()))
+        #expect(try String(contentsOf: fixture.original, encoding: .utf8) == "original-bytes")
+    }
+
+    /// The app makes the choice wait between its first check and the move. If the choice is late, that check sees the change.
+    @Test func aRepairCopyThatAnAppIsSavingStaysWhereItIs() async throws {
+        let fixture = try RepairFixture(); defer { fixture.remove() }
+        let (record, _) = try await movedAway(fixture)
+        let copy = URL(fileURLWithPath: try #require(record.publishedPath)), finding = try #require(record.finding)
+        let service = RepairRecovery(operations: fixture.store, access: RepairAccess(), undoRoot: fixture.undo)
+        var attempt: Task<FindingSnapshot, any Error>?
+        var coordinationError: NSError?, saveError: (any Error)?
+        NSFileCoordinator().coordinate(writingItemAt: copy, options: .forMerging, error: &coordinationError) { _ in
+            attempt = Task.detached { try await service.resolve(finding, choice: .useRepairCopy) }
+            Thread.sleep(forTimeInterval: 0.2)
+            do { try Data("newer-contents".utf8).write(to: copy) } catch { saveError = error }
+        }
+        #expect(coordinationError == nil && saveError == nil)
+        let choice = try #require(attempt)
+        await #expect(throws: (any Error).self) { try await choice.value }
+        #expect(try String(contentsOf: copy, encoding: .utf8) == "newer-contents")
+        #expect(!FileManager.default.fileExists(atPath: fixture.original.path))
+    }
+
     @Test(arguments: ["original present", "folder in the way", "copy changed", "copy missing", "no digest"])
     func aRepairCopyIsRefusedUnlessItIsVerifiedAndThePathIsEmpty(_ problem: String) async throws {
         let fixture = try RepairFixture(); defer { fixture.remove() }

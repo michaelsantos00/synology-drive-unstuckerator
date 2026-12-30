@@ -158,14 +158,18 @@ public struct RepairRecovery: Sendable {
                 try operations.save(record)
             }
             if choice == .useRepairCopy, let path = record.publishedPath {
-                try FileIntegrity.coordinated(original: original, retry: URL(fileURLWithPath: path)) { original, copy in
+                let copy = URL(fileURLWithPath: path)
+                record = try FileIntegrity.coordinated(original: original, retry: copy) { _, _ in
                     guard try Self.isVerifiedCopy(record, original: original) else { throw RetryFinalizerError.unreadable(copy.path) }
+                    // Auto-fix tells by this that the file was already repaired once. Its date can have changed since it was copied.
+                    // Saved before the move, because after a crash right behind it nothing else would say so.
+                    var placing = record
+                    placing.retryIdentity = try FileIntegrity.identity(copy)
+                    try operations.save(placing)
                     try FileIntegrity.moveExclusively(copy, original)
                     guard try FileIntegrity.sha256(original) == record.sourceSHA256 else { throw RetryFinalizerError.unreadable(original.path) }
+                    return placing
                 }
-                // Auto-fix tells by this that the file was already repaired once. Its date can have changed since it was copied.
-                record.retryIdentity = try FileIntegrity.identity(original)
-                try operations.save(record)
             }
             let paths = Set([record.publishedPath, record.stagedPath].compactMap { $0 })
             for path in paths where path != original.path {
