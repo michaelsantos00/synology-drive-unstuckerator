@@ -16,13 +16,13 @@ public enum FindingNotifier {
         }
     }
 
-    private static var queued: [(title: String, body: String, findingID: UUID?)] = []
+    private static var queued: [(title: String, body: String, findingID: UUID?, list: ActivityFilter?)] = []
     private static var pending: Task<Void, Never>?
     /// A loose binary from `swift run` has no bundle identifier. NotificationCenter raises if one is missing.
     private static var canNotify: Bool { Bundle.main.bundleIdentifier != nil }
 
     /// Routes notification clicks. Must run before launch finishes so a click that relaunches is not lost.
-    static func install(open: @escaping @MainActor (UUID?) -> Void) {
+    static func install(open: @escaping @MainActor (UUID?, ActivityFilter?) -> Void) {
         guard canNotify else { return }
         NotificationRouter.shared.open = open
         UNUserNotificationCenter.current().delegate = NotificationRouter.shared
@@ -45,9 +45,10 @@ public enum FindingNotifier {
     }
 
     /// Updates arriving together become one notification, so a scan cannot flood Notification Center.
-    static func notify(title: String, body: String, findingID: UUID?) {
+    /// `list` is the list a click opens when the notification isn't about one finding.
+    static func notify(title: String, body: String, findingID: UUID?, list: ActivityFilter? = nil) {
         guard canNotify else { return }
-        queued.append((title, body, findingID))
+        queued.append((title, body, findingID, list))
         guard pending == nil else { return }
         pending = Task {
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
@@ -56,7 +57,8 @@ public enum FindingNotifier {
             let content = UNMutableNotificationContent()
             if notices.count == 1 {
                 content.title = notices[0].title; content.body = notices[0].body
-                if let id = notices[0].findingID { content.userInfo = ["findingID": id.uuidString] }
+                if let id = notices[0].findingID { content.userInfo["findingID"] = id.uuidString }
+                if let list = notices[0].list { content.userInfo["list"] = list.rawValue }
             } else {
                 content.title = "Synology Drive Unstuckerator"
                 content.body = "\(notices.count) files changed state. "
@@ -77,11 +79,11 @@ public enum FindingNotifier {
 @MainActor
 final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationRouter()
-    var open: @MainActor (UUID?) -> Void = { _ in }
+    var open: @MainActor (UUID?, ActivityFilter?) -> Void = { _, _ in }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        let id = (response.notification.request.content.userInfo["findingID"] as? String).flatMap(UUID.init(uuidString:))
-        await open(id)
+        let info = response.notification.request.content.userInfo
+        await open((info["findingID"] as? String).flatMap(UUID.init(uuidString:)), (info["list"] as? String).flatMap(ActivityFilter.init(rawValue:)))
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,

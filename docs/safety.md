@@ -53,12 +53,31 @@ These rules are part of the product. They are not suggestions.
 - A durable record is written before every `chmod`. Launch-time recovery restores any record left pending, including after a crash. If a post-change record cannot be saved, the app restores immediately.
 - Git recovery never uses `sudo`, `chown`, ACL removal, immutable-flag changes, shell commands, Git subprocesses, Synology database edits, or signals to Synology processes. It runs only while the app is running; there is no privileged helper.
 
+## Files that are empty on this Mac
+
+- For some items macOS has a size of 0 on record while Synology has the right one. Such a file comes back with 0 bytes when macOS clears it and downloads it again. The NAS copy is unaffected, so the rules here protect two things: the file on the NAS, and anything saved here meanwhile.
+- Finding is read-only. A file counts only when it has 0 bytes here, Synology's record of the same item has a size and a content hash, and both modification dates agree within 2 seconds. It has to stay that way for 60 seconds, and `evaluate` has to report that same item as uploaded. A file someone emptied on purpose has a newer date and never counts.
+- The search downloads nothing. Its thread tells macOS to fail rather than download, and it skips folders that exist only as placeholders. It does not contact the NAS.
+- A folder that cannot be read is reported as unchecked, never as fine. Files already found there and the user's Ignore choices are kept.
+- No restore starts by itself. Automatic repair and its permission do not extend to these files.
+- Never write contents into the emptied file. macOS keeps the wrong size, so the file is emptied again or stops uploading. Only a new item gets a new record.
+- The contents come from a file Synology has on record with the same size and content hash, from the same path on the mounted share, or from a copy the user chooses. The server is read only after the user asks for a restore; the list of mounted shares is local.
+- The contents are copied to a folder outside the synced one, read back, and published from there under a `.__requeued-<yyyyMMdd-HHmmss>` name. Nothing is replaced unless Synology's own hash of the uploaded copy equals the hash it has on record for the original.
+- macOS can record the wrong size for the new copy as well, and neither `evaluate` nor the size on disk shows it. So the copy is cleared, downloaded again, and compared by SHA-256 before it replaces anything. The check is skipped only when macOS refuses to clear the copy, as it does for a file that is kept downloaded.
+- Ask macOS to clear only the copy this restore made, or a restored file that was online-only before. Never clear any other file: it might have the wrong size on record too.
+- Right before the swap, Synology's record, the file's identity, and its size of 0 are checked again, and no app may have it open for writing. Under file coordination both files are checked once more. The empty file is moved out of the folder and the copy moved in; neither move overwrites anything.
+- Each step is saved before it happens. An interrupted restore leaves exactly one file at the path. Before the swap that is the original, and the copy is removed. Once the original has been set aside, its name goes to the checked copy, never back to the empty file, which macOS could send to the NAS.
+- A copy that someone edited is left where it is and reported. So is the copy when another file has taken the name meanwhile.
+- While the synced folder is unavailable, an interrupted restore waits, and no other starts.
+- A restore, an upload repair, and Undo take the same per-path lease, so two of them never work on one file.
+
 ## Processes and commands
 
 - The only File Provider command the app may run is `/usr/bin/fileproviderctl` with the arguments `evaluate` and one path. Arguments are passed as an array. Paths are never interpolated into a shell string.
 - Do not run `fileproviderctl repair` or `fileproviderctl check`.
 - Do not signal `fileproviderd`, `cloud-drive-eventd`, or any Synology process. `cloud-drive-eventd` is setuid root.
 - Do not edit Synology's SQLite databases or File Provider caches.
+- Do not open Synology's databases either: SQLite may write to a database it opens. Clone the database and its log on the same volume, make sure the database did not change meanwhile, read the clone, and delete it. This covers the file records and the list of synced folders.
 - Do not add this source repository as a watched root.
 
 ## Disk space
@@ -68,6 +87,7 @@ These rules are part of the product. They are not suggestions.
 - Otherwise (no validated clone) require at least the greater of twice the source size and the source size plus the reserve.
 - Cross-volume staging is blocked outright.
 - Warn when free space is under 100 GiB. The warning does not by itself block a clone that passed the checks above.
+- Restoring an empty file needs room for two copies plus the reserve: the working copy, and the new file that macOS downloads again during the check.
 
 ## Scope of a watched root
 

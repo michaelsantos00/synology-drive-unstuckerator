@@ -8,6 +8,8 @@ public final class MonitorSession {
     private let engine: MonitoringEngine
     private let gitRecovery: GitSyncRecoveryService?
     private let gitRecoveryError: String?
+    private let emptiedFiles: EmptiedFileService?
+    private let emptiedFilesError: String?
     private let progress = RepairProgress()
     private let environment: ManualRequeueAction.Environment
     private let verificationTask: Task<Void, Never>
@@ -29,6 +31,19 @@ public final class MonitorSession {
             // Git recovery is independent. A problem in its folder must not stop upload repair.
             gitRecovery = nil
             gitRecoveryError = error.localizedDescription
+        }
+        do {
+            let store = try EmptiedFileStore(root: support.appendingPathComponent("EmptiedFiles", isDirectory: true))
+            let catalog = SynologyCatalog(scratch: store.readingFolder)
+            emptiedFiles = EmptiedFileService(store: store, access: access, catalog: catalog) {
+                guard !UserDefaults.standard.bool(forKey: "monitoringPaused") else { return nil }
+                return try? await repository.roots().filter(\.enabled).map(\.path)
+            }
+            emptiedFilesError = nil
+        } catch {
+            // Independent as well: upload repair works without it.
+            emptiedFiles = nil
+            emptiedFilesError = error.localizedDescription
         }
         let progress = self.progress
         environment = ManualRequeueAction.Environment(onProgress: { await progress.emit($0) }, operations: operations, access: access,
@@ -126,6 +141,11 @@ public final class MonitorSession {
             callbacks.removeGitRecoveryRoot = { _ in throw MonitoringError.blocked(reason: reason) }
             callbacks.removeGitRecoveryRepository = { _ in throw MonitoringError.blocked(reason: reason) }
         }
+        if let emptiedFiles = self.emptiedFiles {
+            callbacks.restoreEmptiedFiles = { ids, source in await emptiedFiles.restore(ids, from: source) }
+            callbacks.cancelEmptiedFileRestores = { ids in await emptiedFiles.cancel(ids) }
+            callbacks.setEmptiedFilesIgnored = { isIgnored, ids in try await emptiedFiles.setIgnored(isIgnored, ids: ids) }
+        }
         callbacks.loadUnavailableRoots = { [engine] in await engine.unavailableRootIDs }
         callbacks.startPaused = { [engine] roots, paused in try await engine.start(roots: roots, paused: paused, persist: false, allowUnavailable: true) }
         callbacks.saveRoots = { [repository] roots in
@@ -145,7 +165,9 @@ public final class MonitorSession {
         }
         callbacks.loadEventPage = { [repository] limit, offset in try await repository.events(limit: limit, offset: offset) }
         callbacks.start = { [engine] in try await engine.start(roots: $0) }
-        callbacks.scan = { [engine, repository] in
+        callbacks.scan = { [engine, repository, emptiedFiles] in
+            // This search reads every file, not only recent ones, so the scan doesn't wait for it.
+            Task { await emptiedFiles?.searchNow() }
             try await engine.scanNow()
             return try await repository.findings(matching: nil)
         }
@@ -237,6 +259,7 @@ public final class MonitorSession {
 
     public func shutdown() async {
         await gitRecovery?.shutdown()
+        await emptiedFiles?.shutdown()
     }
 
     deinit { purgeTask.cancel(); verificationTask.cancel(); wakeTask?.cancel() }
@@ -257,6 +280,20 @@ public final class MonitorSession {
                 }
             )
             await gitRecovery.start()
+        }
+        if let emptiedFiles {
+            await emptiedFiles.setHandlers(
+                onSnapshot: { [weak model] snapshot in
+                    await MainActor.run { model?.applyEmptiedFiles(snapshot) }
+                },
+                onActivity: { [repository, weak model] event in
+                    try? await repository.append(event)
+                    await MainActor.run { model?.applyEmptiedFilesActivity(event) }
+                }
+            )
+            await emptiedFiles.start()
+        } else {
+            model.applyEmptiedFiles(EmptiedFilesSnapshot(problem: emptiedFilesError))
         }
         wakeTask = Task { @MainActor [weak model] in
             for await _ in NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification).map({ _ in true }) {

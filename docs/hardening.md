@@ -109,4 +109,24 @@ Third round, from three independent reviews (functionality, efficiency, effectiv
 - Round-5 review found and fixed: on a row whose later repair succeeded, a staged copy left by an earlier stopped attempt made the inspector offer Keep Current Original, which closed the successful repair and removed its Undo. The inspector now offers only Retain Staged Copy and Close… for that copy, and recovery refuses to resolve a completed or closed operation.
 - Path redaction was not saved across launches; the disk warning could not be set below 100 GiB; the Undo wording changed while another repair ran; Retained Files search ignored unreadable operation records; the menu rows' status icons were read aloud by name; Found at Setup could only be marked reviewed from Settings; and Welcome's Settings button opened the wrong tab.
 
-Left as is, by policy: a timed-out `fileproviderctl` or `lsof` child keeps its slot until it exits and is not signaled. With waiting admission, other checks are delayed rather than failed, but four hung children still hold every slot.
+## Files that turn up empty
+
+A project on an on-demand folder had 27 files of 0 bytes whose NAS copies were intact. What was found on a live system, on December 30:
+
+- For each of them macOS's File Provider had a size of 0 on record, while Synology's record had the right size and hash. The bytes were lost only when macOS cleared the file and downloaded it again. Low disk space probably made macOS clear them, but the wrong size is what emptied them.
+- Downloading them again left them empty (4 files tried). Writing the contents back into the same item did not last: files looped between uploading and downloading, or failed with `-2005`.
+- A new item with the same contents, swapped in for the old one, lasted. All 27 files were restored this way and are identical to the NAS copies by SHA-256.
+- A new item's record can be wrong too. It happened to a few of this app's own repaired files, and to none of about 22 copies made by hand. Neither `evaluate` nor the size on disk shows it, which is why a restore clears its copy and downloads it again before the swap.
+- Files that still have their contents can have the wrong size on record. The app cannot see this: only macOS's own File Provider database shows it, and reading that needs Full Disk Access.
+
+Verified live, read-only: the search went through three on-demand folders with about 3 million files and listed two, both empty here with contents on record at Synology. It took 0.7 to 61 seconds a folder. An app without Full Disk Access can read Synology's records.
+
+Not verified live: `EmptiedFileRestorer` itself. Its steps match the ones done by hand, and its tests run against a stand-in, but the wrong size cannot be produced on demand. Renaming or removing a file while macOS has it cleared was not tried either; that happens only when a restore is cancelled during its last check.
+
+An ordinary repair does not clear and download its copy, so it can still leave a file with the wrong size on record. If macOS later empties that file, it is found and offered for restore.
+
+The tests were checked by removing one safety check at a time. A few removals stay unnoticed because a later check catches the same case.
+
+## Left as is, by policy
+
+A timed-out `fileproviderctl` or `lsof` child keeps its slot until it exits and is not signaled. With waiting admission, other checks are delayed rather than failed, but four hung children still hold every slot.

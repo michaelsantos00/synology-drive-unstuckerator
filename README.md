@@ -2,7 +2,7 @@
 
 ![Synology Drive Unstuckerator: a dark-blue arrow beside a light-blue D](Brand/banner.png)
 
-Synology Drive Unstuckerator is a menu-bar utility for macOS. It watches folders you choose inside Synology Drive, records permanent File Provider upload failures, and can publish one verified retry copy of a file that Synology has stopped uploading.
+Synology Drive Unstuckerator is a menu-bar utility for macOS. It watches folders you choose inside Synology Drive, records permanent File Provider upload failures, and can publish one verified retry copy of a file that Synology has stopped uploading. It also finds files that macOS emptied on this Mac while the NAS still has their contents, and restores them when you ask.
 
 The name, mark, and colors are in [docs/brand.md](docs/brand.md).
 
@@ -21,6 +21,7 @@ Synology Drive Unstuckerator:
 5. Revalidates both file versions and their SHA-256 digests before archiving the original and moving the verified sibling to the original name. Local placement and final-name upload acknowledgment are separate stages. The original remains retained until the final filename also reports uploaded. If Synology reports the final filename itself failed to upload, the file returns to **Attention** with **Check Final Name** and **Undo**; no further copy is made. **Check Upload** resumes the recorded sibling; changed files and interrupted filesystem operations go to **Recovery**. If the original was replaced by a newer version that uploads, and no copy from the repair is left, that review closes itself. If the file is edited, replaced, or removed after placement but before the final name is acknowledged, it goes to **Recovery** too: **Keep Current Original** keeps the current file and resumes monitoring, and the archived original stays retained. If you moved or deleted the original yourself, **Use Repair Copy** gives the verified copy its name, and **Close Repair** clears the notice without putting anything back.
 6. Offers **Undo** for 6 hours after final-name upload acknowledgment, while the replacement remains unchanged. Undo refuses to displace a newer edit. Interrupted operations, legacy archives, and parked recovery copies stay outside automatic expiry; Activity → Retained Files shows them and offers Reveal in Finder and Export Copy. After Undo, the restored original is checked again like any other file.
 7. Has a separate, opt-in **Git Sync** recovery for Synology's `locked/no permission` retry loop on the files Git makes read-only: objects, packs, and commit graphs. It verifies the exact Git file, temporarily adds owner write (`0444` → `0644`), waits for Synology to confirm the download, then restores `0444`. It never writes the file's contents and does not use the retry-copy/Undo pipeline.
+8. Finds files that are **empty on this Mac but not on the NAS** and offers **Restore**. A new copy with the same contents takes the empty file's place, but only after Synology Drive has uploaded it and it has survived being cleared and downloaded again. See [Files that are empty on this Mac](#files-that-are-empty-on-this-mac).
 
 Nothing is removed before Synology reports the replacement uploaded. The original is not overwritten in place.
 
@@ -86,7 +87,7 @@ Do not signal `fileproviderd`, `cloud-drive-eventd`, or any other Synology proce
 4. Press **Apply Rules**. Monitoring and auto-fix choices save immediately; file types and rules show an unapplied indicator until applied. Switching folders offers to discard unapplied edits.
 5. Click the menu-bar icon. The menu shows the state, up to five files that need attention, and **Checking**, **Repairing**, and **Recent** submenus with their counts. Each file is a submenu with its status and actions such as **Fix**, **Undo Replacement**, and **Reveal in Finder**. A small badge on the icon shows when monitoring is paused or a folder cannot be read. **Scan Now** discovers eligible files modified in the last 7 days and rechecks older known failures. To check an older file that was never found, use **Check File…** in the Activity toolbar; a failure still needs its second check a minute later. Files younger than the stability wait are listed and checked again later. They are not dropped silently. Scheduled scans skip files Synology reported uploaded within the last hour; **Scan Now** checks everything again. If folders inside a watched folder cannot be read, the scan entry in Activity says how many items were missed. If Synology Drive stops answering status checks, the scan stops early and tries again at the next pass instead of marking files unreadable. After the Mac wakes, the next check waits briefly for Synology Drive to reconnect.
 6. **Fix** runs only for the file on that row. **Undo** restores an original that is still inside the 6-hour window. Click a file to open it in **Activity**.
-7. **Activity** lists files by queue (Needs Attention, Checking, Repairing, Recent), retained files for recovery, and history (All Activity, Found at Setup, Earlier Versions, Ignored, Errors). **Found at Setup** shows its count and offers **Mark Setup as Reviewed** while a folder's setup is unreviewed. Select a file to see what happened, what happens next, its copies, and its history in the inspector. Right-click a file for **Reveal in Finder**, **Copy Diagnostic**, **Ignore This Version**, and **Mark as Resolved**. Search filters the current list.
+7. **Activity** lists files by queue (Needs Attention, Checking, Repairing, Recent), retained files for recovery, files that are empty on this Mac, and history (All Activity, Found at Setup, Earlier Versions, Ignored, Errors). **Found at Setup** shows its count and offers **Mark Setup as Reviewed** while a folder's setup is unreviewed. Select a file to see what happened, what happens next, its copies, and its history in the inspector. Right-click a file for **Reveal in Finder**, **Copy Diagnostic**, **Ignore This Version**, and **Mark as Resolved**. Search filters the current list.
 8. **More (…) → Clear Unprotected History…** clears local findings and activity. Active repairs, operation records, Undo access, ignored files, and files found at setup are kept.
 
 Use **Settings → General** for opening at login, notifications, monitoring, auto-fix, and the disk warning threshold (20 GiB or more). macOS may ask you to approve the login item. Clicking a notification opens that file in Activity; each file keeps its latest notification in Notification Center. Use **Diagnostics** for privacy (saved across launches), report export, and a shortcut to the app's data folder.
@@ -106,6 +107,26 @@ Synology Drive can repeatedly fail to replace a Git object, pack, or commit grap
 
 Git recovery is off by default. It runs while the app is running; enable **Open at Login** in General if you want it to cover unattended syncs. It does not run a launchd helper, use `sudo`, change Synology's databases, or exclude `.git` from sync. Keep using normal Git practice: let Synology finish syncing a repository before working in that same repository on another Mac.
 
+## Files that are empty on this Mac
+
+For some files in on-demand folders, macOS has a size of 0 bytes on record although Synology Drive has the right one. Nothing shows at first. When macOS later removes such a file's contents to free up space and downloads them again, the file comes back empty. The file on the NAS is not affected. Downloading it again does not help, and contents written back into the same file do not last, because macOS keeps the wrong size. Only a new copy gets a new record.
+
+**Leave an empty file alone until it is restored.** Saving into it or deleting it would change the file on the NAS too.
+
+1. Once an hour, and with **Scan Now**, the app looks for files of 0 bytes in all watched folders and compares them with Synology Drive's own records on this Mac. A file is listed when Synology Drive has contents on record for it, the modification date is unchanged, and the file has stayed that way for a minute. A file you emptied yourself has a newer date and is not listed. The search downloads nothing and does not contact the NAS.
+2. A notification and the menu say how many files there are. **Activity → Empty on This Mac** lists them, with **Restore** for each file, **Restore All**, and **Ignore** in a file's menu. No restore starts by itself, with auto-fix on either.
+3. **Restore** takes the contents from an identical file in the same synced folder, or from the shared folder on the NAS if it is connected in Finder. Otherwise choose **Restore from a Copy…** and pick a file, for example from a backup.
+4. The contents go into the file's folder as a new copy with a temporary `.__requeued-` name, and Synology Drive uploads it. Its content hash must be the one Synology Drive has on record for the original, or nothing is replaced.
+5. macOS sometimes gets the new copy's size wrong as well, and nothing shows it. So the app has macOS clear the copy and download it again, and compares the SHA-256. If the contents are gone, it starts over with another copy, up to three times. Only when macOS refuses to clear the copy, as it does for files that are kept downloaded, is this check skipped.
+6. Only then does the copy take the empty file's place, with its dates, permissions, and Finder tags. **Cancel** or quitting before that removes the copy and leaves everything as it was. After a crash, the next launch finishes or undoes the restore.
+
+Limits:
+
+- A file with the wrong size on record looks like any other until macOS empties it. The app cannot find it earlier.
+- Synology Drive sees the restored file as a new one, so older versions of it may no longer be listed with it.
+- A restore needs free space for two copies of the file plus the 20 GiB reserve.
+- Folders that macOS shows only as placeholders are skipped, because looking inside would download them.
+
 ## Where data lives
 
 All of this is outside the synced folder:
@@ -117,6 +138,7 @@ All of this is outside the synced folder:
 | `~/Library/Application Support/Synology Drive Unstuckerator/Undo` | Verified originals with a 6-hour Undo window; unresolved recovery copies retained until reviewed |
 | `~/Library/Application Support/Synology Drive Unstuckerator/Journals` | Durable JSON operation records, plus per-path process locks |
 | `~/Library/Application Support/Synology Drive Unstuckerator/GitRecovery` | Git recovery settings and durable permission-change records |
+| `~/Library/Application Support/Synology Drive Unstuckerator/EmptiedFiles` | Ignored empty files, the record and working copy of a restore in progress, and short-lived copies of Synology Drive's records |
 
 Activity keeps routine scan entries for 7 days and other entries for 180 days. Operation records and retained files are not affected by that limit.
 
@@ -126,6 +148,7 @@ The first launch under this name moves a folder left behind by an earlier name, 
 
 - The tool only runs `/usr/bin/fileproviderctl evaluate`. It does not run `fileproviderctl repair`.
 - Git Sync does not use a shell or a Git subprocess. Its only mutation is a checked `0444` → `0644` permission grant on an authorized, integrity-checked file in a `.git` object store, followed by restoration of `0444`. The record is durable before the change, and launch/quit recovery restores interruptions.
+- Restoring an empty file asks macOS to clear two kinds of file only: the new copy it just uploaded, and a restored file that was online-only before. Synology Drive's databases are never opened or changed; the app reads short-lived private copies of them.
 - Exit code 0 from `evaluate` is not treated as "healthy". The parser requires one complete `fileproviderItems` dictionary and fails closed on output it does not understand.
 - A fix refuses to publish on insufficient free space. When the same-volume clone check passes, the required headroom is the configured reserve (20 GiB by default, floored at 1 GiB), because a clone does not need a second full copy of the bytes. Otherwise it requires at least the greater of twice the file size and the file size plus reserve. Cross-volume staging is blocked.
 - The source and the staged copy are both SHA-256 hashed and compared before publication. This is not a checksum of the file on the NAS. A hash mismatch or a failed move stops the attempt and leaves the staged file in place for inspection, listed under **Retained Files** until **Keep Current Original** (or **Retain Staged Copy and Close…** on that repair's row) moves it into retained storage; a cross-volume stage is blocked before staging begins. Undo removes the record of the archive it restored, so Retained Files lists only copies that still exist.
