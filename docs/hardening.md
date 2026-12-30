@@ -161,6 +161,8 @@ Found afterwards, in macOS's resource reports about the installed version: compa
 
 Also from those reports: the app could write more to disk than the 2 GB a day macOS considers normal. Every scheduled scan wrote and removed a lock file for each recent file, thousands of them every five minutes, and saved every row it had only checked again. Both now happen only when there is something to do or to say.
 
+In first use, a restore failed at its last step after the upload, because the question whether an app has the file open got no answer within five seconds while the NAS was busy. The app now waits longer for that answer and asks again for up to half an hour, and does the same when Synology Drive's records are busy.
+
 The tests were checked by removing one safety check at a time. One of 173 removals stays unnoticed. It needs an edit in the middle of a read.
 
 ## Left as is, by policy
