@@ -106,14 +106,26 @@ import Testing
             stop.finish()
         }
         for await _ in started {}
-        for _ in 0..<12 {
-            let (sum, expected) = try drive.catalog.withItems(of: drive.task) { items in
-                (try parts.reduce(0) { try $0 + (items.item(at: $1)?.size ?? 0) }, try items.item(at: "sum")?.size)
+        let reads = Result {
+            let deadline = ContinuousClock.now + .seconds(60)
+            var count = 0
+            while count < 12 {
+                do {
+                    let (sum, expected) = try drive.catalog.withItems(of: drive.task) { items in
+                        (try parts.reduce(0) { try $0 + (items.item(at: $1)?.size ?? 0) }, try items.item(at: "sum")?.size)
+                    }
+                    #expect(sum == expected && sum > 0)
+                    count += 1
+                } catch SynologyCatalogError.busy {
+                    // On a busy Mac a read can find no pause in time. It says so instead of guessing.
+                    try #require(ContinuousClock.now < deadline, "No read ever succeeded.")
+                }
             }
-            #expect(sum == expected && sum > 0)
         }
+        // Whatever the reads came to, the writer has to end before its files are removed.
         isDone.withLock { $0 = true }
         for await _ in stopped {}
+        try reads.get()
     }
 }
 
