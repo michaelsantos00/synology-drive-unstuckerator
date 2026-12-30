@@ -115,6 +115,109 @@ import Testing
         #expect(try UndoArchive.purgeExpired(root: fixture.undo, now: .distantFuture) == 0)
     }
 
+    /// A repair stopped in Recovery because its original was moved to another folder after the copy was published.
+    private func movedAway(_ fixture: RepairFixture) async throws -> (record: RequeueJournal, moved: URL) {
+        var record = try await fixture.publish()
+        record.phase = .recoveryRequired; try fixture.store.save(record)
+        let moved = fixture.root.appendingPathComponent("moved-by-user.mp4")
+        try FileManager.default.moveItem(at: fixture.original, to: moved)
+        return (record, moved)
+    }
+
+    @Test func aRepairCanCloseAfterItsWholeFolderMoved() async throws {
+        let fixture = try RepairFixture(); defer { fixture.remove() }
+        var record = try await fixture.publish()
+        // The project folder is gone from the watched folder; only the private staged copy is left.
+        let folder = fixture.root.appendingPathComponent("Moved Project"), staged = try #require(record.publishedPath)
+        record.source.canonicalPath = folder.appendingPathComponent("original.mp4").path
+        record.publishedPath = folder.appendingPathComponent("retry.mp4").path
+        record.stagedPath = staged
+        record.phase = .recoveryRequired
+        record.finding?.canonicalPath = record.source.canonicalPath
+        try fixture.store.save(record)
+        let service = RepairRecovery(operations: fixture.store, access: RepairAccess(), undoRoot: fixture.undo)
+        let closed = try await service.resolve(#require(record.finding), choice: .closeWithoutOriginal, watchedRoot: fixture.root.path)
+        #expect(closed.disposition == .sourceChanged)
+        #expect(try fixture.store.pending(path: record.source.canonicalPath) == nil)
+        #expect(!FileManager.default.fileExists(atPath: staged) && UndoArchive.records(in: fixture.undo).count == 1)
+    }
+
+    @Test func aRepairCopyCanTakeTheNameOfAMovedOriginal() async throws {
+        let fixture = try RepairFixture(); defer { fixture.remove() }
+        let (record, moved) = try await movedAway(fixture)
+        let service = RepairRecovery(operations: fixture.store, access: RepairAccess(), undoRoot: fixture.undo)
+        let result = try await service.resolve(#require(record.finding), choice: .useRepairCopy)
+        #expect(result.disposition == .observing && !result.hasRepairEvidence && result.id != record.finding?.id)
+        #expect(result.inode == record.retryIdentity?.inode)
+        #expect(try String(contentsOf: fixture.original, encoding: .utf8) == "original-bytes")
+        #expect(!FileManager.default.fileExists(atPath: try #require(record.publishedPath)))
+        #expect(try String(contentsOf: moved, encoding: .utf8) == "original-bytes")
+        #expect(try fixture.store.pending(path: record.source.canonicalPath) == nil)
+        #expect(try fixture.store.records().first?.finding?.disposition == .ignored)
+        // The copy holds the version that was already repaired once, so auto-fix must not copy it again.
+        #expect(AutomaticRepairCoordinator.hasOperation(for: result, in: try fixture.store.records()))
+    }
+
+    @Test(arguments: ["original present", "folder in the way", "copy changed", "copy missing", "no digest"])
+    func aRepairCopyIsRefusedUnlessItIsVerifiedAndThePathIsEmpty(_ problem: String) async throws {
+        let fixture = try RepairFixture(); defer { fixture.remove() }
+        let (stopped, moved) = try await movedAway(fixture)
+        var record = stopped
+        let copy = URL(fileURLWithPath: try #require(record.publishedPath))
+        switch problem {
+        case "original present": try FileManager.default.moveItem(at: moved, to: fixture.original)
+        case "folder in the way": try FileManager.default.createDirectory(at: fixture.original, withIntermediateDirectories: false)
+        case "copy changed": try Data("edited-by-user".utf8).write(to: copy)
+        case "copy missing": try FileManager.default.removeItem(at: copy)
+        default: record.sourceSHA256 = nil; try fixture.store.save(record)
+        }
+        let before = try fixture.store.records()
+        let service = RepairRecovery(operations: fixture.store, access: RepairAccess(), undoRoot: fixture.undo)
+        await #expect(throws: (any Error).self) { try await service.resolve(#require(record.finding), choice: .useRepairCopy) }
+        #expect(try fixture.store.records() == before)
+        #expect(FileManager.default.fileExists(atPath: copy.path) == (problem != "copy missing"))
+        #expect(UndoArchive.records(in: fixture.undo).isEmpty)
+    }
+
+    @Test(arguments: [true, false]) func aRepairCanCloseWithoutItsMovedOriginal(copyRemains: Bool) async throws {
+        let fixture = try RepairFixture(); defer { fixture.remove() }
+        let (record, moved) = try await movedAway(fixture)
+        let copy = try #require(record.publishedPath), finding = try #require(record.finding)
+        if !copyRemains { try FileManager.default.removeItem(atPath: copy) }
+        let service = RepairRecovery(operations: fixture.store, access: RepairAccess(), undoRoot: fixture.undo)
+        let closed = try await service.resolve(finding, choice: .closeWithoutOriginal, watchedRoot: fixture.root.path)
+        // The row becomes history and no longer owns the path; a file moved back is checked like any other.
+        #expect(closed.id == finding.id && closed.disposition == .sourceChanged)
+        #expect(closed.providerState == MonitoringEngine.movedOrDeletedState && !closed.hasRepairEvidence)
+        #expect(closed.attemptCount == 0 && closed.confirmationCount == 0)
+        #expect(try fixture.store.pending(path: record.source.canonicalPath) == nil)
+        // Detached, so relaunch does not put the repair's row back.
+        let saved = try #require(try fixture.store.records().first)
+        #expect(saved.phase == .ignored && saved.finding == nil && saved.nextFinding == nil)
+        // Nothing is deleted or put at the original path: the copy waits in retained storage.
+        #expect(!FileManager.default.fileExists(atPath: fixture.original.path) && !FileManager.default.fileExists(atPath: copy))
+        #expect(try String(contentsOf: moved, encoding: .utf8) == "original-bytes")
+        let retained = UndoArchive.records(in: fixture.undo)
+        #expect(retained.count == (copyRemains ? 1 : 0))
+        if let kept = retained.first {
+            #expect(try String(contentsOf: UndoArchive.payloadURL(kept, root: fixture.undo), encoding: .utf8) == "original-bytes")
+        }
+        #expect(AutomaticRepairCoordinator.hasOperation(for: closed, in: try fixture.store.records()))
+    }
+
+    @Test(arguments: [true, false]) func aRepairStaysOpenWhileItsOriginalMayStillExist(folderIsOffline: Bool) async throws {
+        let fixture = try RepairFixture(); defer { fixture.remove() }
+        let (record, moved) = try await movedAway(fixture)
+        if !folderIsOffline { try FileManager.default.moveItem(at: moved, to: fixture.original) }
+        let watched = folderIsOffline ? fixture.root.appendingPathComponent("Unmounted").path : fixture.root.path
+        let service = RepairRecovery(operations: fixture.store, access: RepairAccess(), undoRoot: fixture.undo)
+        await #expect(throws: MonitoringError.self) {
+            try await service.resolve(#require(record.finding), choice: .closeWithoutOriginal, watchedRoot: watched)
+        }
+        #expect(try fixture.store.records().first == record)
+        #expect(FileManager.default.fileExists(atPath: try #require(record.publishedPath)))
+    }
+
     @Test func metadataOnlyProviderChangeRetainsDigestProtection() async throws {
         let fixture = try RepairFixture(); defer { fixture.remove() }
         let record = try await fixture.publish { path in

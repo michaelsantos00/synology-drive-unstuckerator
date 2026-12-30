@@ -364,6 +364,49 @@ import DriveMonitorCore
         #expect(try environment.operations.records().first?.phase == .ignored)
     }
 
+    @Test func recoveryAlwaysOffersAChoiceThatCanBeUsed() {
+        for bits in 0..<32 {
+            let exists = bits & 1 != 0, occupied = exists || bits & 2 != 0, archive = bits & 4 != 0
+            let restore = archive && !occupied && bits & 8 != 0, copy = bits & 16 != 0
+            let options = RecoveryOptions(originalExists: exists, originalOccupied: occupied, hasArchive: archive,
+                                          canRestore: restore, hasUsableCopy: copy)
+            let usable = options.choices.filter(options.isAvailable)
+            #expect(options.isAvailable(.keepCurrentOriginal) == exists)
+            #expect(options.isAvailable(.restoreArchivedOriginal) == restore)
+            #expect(options.isAvailable(.useRepairCopy) == (copy && !occupied))
+            #expect(options.isAvailable(.closeWithoutOriginal) == !occupied)
+            // Only a folder or link in the way leaves nothing to choose; the note says to move it.
+            #expect(!usable.isEmpty || (occupied && !exists && options.note.contains("Move it away")))
+        }
+    }
+
+    @Test func aFileMovedBackAfterItsRepairClosedIsCheckedAgain() async throws {
+        let fixture = try await Fixture(); defer { fixture.remove() }
+        try FileManager.default.createDirectory(at: fixture.environment.undoRoot, withIntermediateDirectories: true)
+        let pending = try await ManualRequeueAction.perform(id: fixture.finding.id, repository: fixture.repository, environment: fixture.environment)
+        let elsewhere = fixture.root.deletingLastPathComponent().appendingPathComponent("moved-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: elsewhere) }
+        try FileManager.default.moveItem(at: fixture.original, to: elsewhere)
+        let recovery = RepairRecovery(operations: fixture.environment.operations, access: fixture.environment.access, undoRoot: fixture.environment.undoRoot)
+        let closed = try await recovery.resolve(pending, choice: .closeWithoutOriginal, watchedRoot: fixture.root.path)
+        try await fixture.repository.upsert(closed)
+        // Relaunch leaves the closed row alone.
+        try await restoreRepairOperations(fixture.environment, fixture.repository)
+        #expect(try await fixture.repository.findings(matching: nil).map(\.disposition) == [.sourceChanged])
+        try FileManager.default.moveItem(at: elsewhere, to: fixture.original)
+        let root = WatchedRootSnapshot(id: closed.rootIdentifier, path: fixture.root.path, displayName: "Fixture",
+            enabled: true, extensions: ["mp4"], ignorePatterns: ["*/Undo/*", "*/Staging/*"], minimumStableAge: 0, automaticRequeueEnabled: false)
+        let engine = MonitoringEngine(store: fixture.repository, repairAccess: fixture.environment.access,
+            pendingRepair: { try fixture.environment.operations.knownPending(path: $0) != nil },
+            saveRoot: { try await fixture.repository.save(root: $0) }, runner: fixture.runner,
+            interpreting: ProductionInterpretation.standard, watcherFactory: { RecoveryScanWatcher() }, schedulesReconciliation: false)
+        try await engine.start(roots: [root])
+        #expect(try await engine.evaluateFile(fixture.original.path) == .evaluated)
+        await engine.stop()
+        let again = try #require(try await fixture.repository.findings(matching: nil).first)
+        #expect(again.disposition == .observing && again.errorCode == -2005 && again.confirmationCount == 1)
+    }
+
     @Test func aFolderAtTheOriginalPathAfterPlacementGoesToRecovery() async throws {
         let fixture = try await Fixture(); defer { fixture.remove() }
         await fixture.runner.setMode(.uploaded)

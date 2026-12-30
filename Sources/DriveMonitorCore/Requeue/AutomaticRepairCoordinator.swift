@@ -57,9 +57,13 @@ public final class AutomaticRepairCoordinator {
     /// outcome and whatever the file is called now. Path is ignored so a rename cannot reset it.
     public nonisolated static func hasOperation(for finding: FindingSnapshot, in records: [RequeueJournal]) -> Bool {
         guard let inode = finding.inode else { return true }
-        return records.contains {
-            $0.source.inode == inode && $0.source.fileSize == finding.fileSize
-                && abs($0.source.modificationTime.timeIntervalSince(finding.modificationDate)) < 1
+        func isThisVersion(_ other: UInt64, _ size: Int64, _ modified: Date) -> Bool {
+            other == inode && size == finding.fileSize && abs(modified.timeIntervalSince(finding.modificationDate)) < 1
+        }
+        return records.contains { record in
+            isThisVersion(record.source.inode, record.source.fileSize, record.source.modificationTime)
+                // A repair copy that took the original's name in Recovery is that same content version.
+                || record.phase == .ignored && record.retryIdentity.map { isThisVersion($0.inode, $0.fileSize, $0.modificationTime) } == true
         }
     }
 }

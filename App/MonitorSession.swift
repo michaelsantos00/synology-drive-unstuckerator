@@ -179,7 +179,8 @@ public final class MonitorSession {
         }
         callbacks.resolveRecovery = { [repository] id, choice in
             guard let finding = try await repository.finding(id: id) else { return nil }
-            let result = try await recovery.resolve(finding, choice: choice)
+            let root = try await repository.roots().first { $0.id == finding.rootIdentifier }
+            let result = try await recovery.resolve(finding, choice: choice, watchedRoot: root?.path)
             // Only a choice that created a fresh observation closes a row; the closed snapshot belongs to that operation.
             if result.id != id, let closed = try await offMainActor({
                 try env.operations.records().first(where: { $0.nextFinding?.id == result.id })?.finding
@@ -188,7 +189,7 @@ public final class MonitorSession {
             }
             // When the row was left as it is, its stored state is current; writing back the copy read before the
             // path lock could undo a check that finished in between.
-            if result.id != id { try await repository.upsert(result) }
+            if result != finding { try await repository.upsert(result) }
             return result
         }
         callbacks.closeStoppedRepair = { id in try await recovery.closeStopped(operationID: id) }

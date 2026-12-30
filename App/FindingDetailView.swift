@@ -80,18 +80,16 @@ public struct FindingDetailView: View {
             } message: {
                 Text("The staged copy moves to Retained Files, where you can export or remove it. This file and any later repair, including its Undo, are not changed.")
             }
-            .confirmationDialog(closingStoppedRepair ? "Close this stopped repair?" : "Resolve this interrupted repair?", isPresented: $confirmRecovery) {
-                Button(closingStoppedRepair ? "Close Stopped Repair"
-                       : recoveryChoice == .restoreArchivedOriginal ? "Restore Archived Original" : "Keep Current Original") {
+            .confirmationDialog(closingStoppedRepair ? "Close this stopped repair?" : (recoveryChoice ?? .keepCurrentOriginal).question,
+                                isPresented: $confirmRecovery) {
+                Button(closingStoppedRepair ? "Close Stopped Repair" : (recoveryChoice ?? .keepCurrentOriginal).title) {
                     if let recoveryChoice { model.resolveRecovery(id: findingID, choice: recoveryChoice) }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text(closingStoppedRepair
                     ? "Any staged copy moves to Retained Files, where you can export or remove it. This file’s current status does not change."
-                    : recoveryChoice == .restoreArchivedOriginal
-                    ? "The verified archive moves to the empty original path. Other retained copies move into Recovery."
-                    : "The current original stays in place. Retry and staged copies move into Recovery. Monitoring then checks the kept file again.")
+                    : (recoveryChoice ?? .keepCurrentOriginal).consequence)
             }
         } else {
             ContentUnavailableView("File Unavailable", systemImage: "doc.badge.ellipsis",
@@ -207,6 +205,11 @@ public struct FindingDetailView: View {
         let archive = model.recoveryFiles.first { $0.record.id == operation?.archiveID }
         let restoreAvailable = !originalOccupied && archive?.exists == true
             && archive?.record.archivedSHA256 != nil && archive?.record.archivedSHA256 == operation?.sourceSHA256
+        // The digests are compared with the copy's bytes when the choice is made.
+        let hasUsableCopy = operation?.sourceSHA256 != nil && operation?.sourceSHA256 == operation?.retrySHA256
+            && operation?.publishedPath.map { $0 != finding.canonicalPath && (try? FileIntegrity.identity(URL(fileURLWithPath: $0)).exists) == true } == true
+        let options = RecoveryOptions(originalExists: originalExists, originalOccupied: originalOccupied,
+            hasArchive: archive != nil, canRestore: restoreAvailable, hasUsableCopy: hasUsableCopy)
         return Section {
             copyLocation("Current original", finding.canonicalPath)
             if let path = operation?.publishedPath, path != finding.canonicalPath { copyLocation("Published retry", path) }
@@ -240,21 +243,24 @@ public struct FindingDetailView: View {
                     Text("This repair stopped before publishing. Closing it moves any staged copy to Retained Files; this file is not changed.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    HStack {
-                        Button("Keep Current Original…") { recoveryChoice = .keepCurrentOriginal; closingStoppedRepair = false; confirmRecovery = true }
-                            .disabled(!originalExists || !model.requeueInFlight.isEmpty)
-                        Button("Restore Archived Original…") { recoveryChoice = .restoreArchivedOriginal; closingStoppedRepair = false; confirmRecovery = true }
-                            .disabled(!restoreAvailable || !model.requeueInFlight.isEmpty)
+                    ViewThatFits(in: .horizontal) {
+                        HStack { recoveryButtons(options) }
+                        VStack(alignment: .leading) { recoveryButtons(options) }
                     }
-                    Text(originalOccupied && !originalExists
-                         ? "A folder or link occupies the original path. Move it away before restoring; nothing is overwritten."
-                         : originalExists ? "Restore needs an empty original path; no choice overwrites an existing file."
-                         : "The original path is empty. Restore needs a matching, available archive.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(options.note).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         } header: {
             Text("Copies")
+        }
+    }
+
+    private func recoveryButtons(_ options: RecoveryOptions) -> some View {
+        ForEach(options.choices, id: \.self) { choice in
+            Button(choice.title + "…") { recoveryChoice = choice; closingStoppedRepair = false; confirmRecovery = true }
+                .disabled(!options.isAvailable(choice) || !model.requeueInFlight.isEmpty)
+                .fixedSize()
         }
     }
 
@@ -269,4 +275,57 @@ public struct FindingDetailView: View {
     }
 
     private func date(_ value: Date?) -> String { value?.formatted(date: .abbreviated, time: .shortened) ?? "Not verified" }
+}
+
+/// The recovery choices a repair offers, from what is at each path now. `RepairRecovery` checks everything again.
+struct RecoveryOptions: Equatable {
+    let choices: [RecoveryChoice]
+    let note: String
+    private let unavailable: Set<RecoveryChoice>
+
+    init(originalExists: Bool, originalOccupied: Bool, hasArchive: Bool, canRestore: Bool, hasUsableCopy: Bool) {
+        if originalOccupied {
+            choices = [.keepCurrentOriginal, .restoreArchivedOriginal]
+            unavailable = originalExists ? [.restoreArchivedOriginal] : [.keepCurrentOriginal, .restoreArchivedOriginal]
+            note = originalExists ? "Restore needs an empty original path; no choice overwrites an existing file."
+                : "A folder or link occupies the original path. Move it away before restoring; nothing is overwritten."
+            return
+        }
+        choices = (hasArchive ? [.restoreArchivedOriginal] : []) + (hasUsableCopy ? [.useRepairCopy] : []) + [.closeWithoutOriginal]
+        unavailable = canRestore ? [] : [.restoreArchivedOriginal]
+        let close = " If you moved or deleted the file yourself, choose Close Repair; any copies stay in Retained Files."
+        note = canRestore ? "The original path is empty. Restore puts the archived original back." + close
+            : hasUsableCopy ? "The original is no longer at its path. Use Repair Copy gives the copy the original’s name." + close
+            : "The original is no longer at its path, and no verified copy is left to put there. Close Repair clears this notice; any other copies move to Retained Files."
+    }
+
+    func isAvailable(_ choice: RecoveryChoice) -> Bool { choices.contains(choice) && !unavailable.contains(choice) }
+}
+
+extension RecoveryChoice {
+    var title: String {
+        switch self {
+        case .keepCurrentOriginal: "Keep Current Original"
+        case .restoreArchivedOriginal: "Restore Archived Original"
+        case .useRepairCopy: "Use Repair Copy"
+        case .closeWithoutOriginal: "Close Repair"
+        }
+    }
+
+    var question: String {
+        switch self {
+        case .keepCurrentOriginal, .restoreArchivedOriginal: "Resolve this interrupted repair?"
+        case .useRepairCopy: "Use the repair copy?"
+        case .closeWithoutOriginal: "Close this repair without the original?"
+        }
+    }
+
+    var consequence: String {
+        switch self {
+        case .keepCurrentOriginal: "The current original stays in place. Retry and staged copies move into Recovery. Monitoring then checks the kept file again."
+        case .restoreArchivedOriginal: "The verified archive moves to the empty original path. Other retained copies move into Recovery."
+        case .useRepairCopy: "The copy’s contents are checked again, then it takes the original’s name and monitoring checks it. A file you moved elsewhere is not changed."
+        case .closeWithoutOriginal: "Nothing goes back to the original path. Any copies the repair left move to Retained Files, where you can export or remove them. A file you moved elsewhere is not changed."
+        }
+    }
 }
