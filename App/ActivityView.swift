@@ -218,13 +218,15 @@ public struct ActivityView: View {
     }
 
     /// Reviewing what was found at setup ends here, without a trip back to Settings.
+    /// The text must be able to shrink. With `fixedSize`, its height at the narrowest width becomes the least height of the
+    /// whole window, which pushes this bar out of view.
     private var setupReviewBar: some View {
         HStack(spacing: 12) {
             Image(systemName: "flag").foregroundStyle(.tint).accessibilityHidden(true)
             Text(model.watchingFindings.isEmpty
                  ? "Auto-fix stays off until you review these files. Files listed here always need a manual Fix."
                  : "Some files are still being confirmed and may appear here within a minute. Files listed here always need a manual Fix.")
-                .font(.callout).fixedSize(horizontal: false, vertical: true)
+                .font(.callout)
             Spacer()
             Button("Mark Setup as Reviewed") { model.acknowledgeBaseline() }
                 .disabled(model.acknowledgingBaseline || model.isScanning)
