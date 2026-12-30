@@ -209,8 +209,13 @@ public actor FindingRepository: FindingStoring {
     public func upsert(_ finding: FindingSnapshot) async throws {
         let id = finding.id
         let query = FetchDescriptor<StoredFinding>(predicate: #Predicate { $0.id == id })
-        if let stored = try modelContext.fetch(query).first { stored.update(from: finding) }
-        else { modelContext.insert(StoredFinding(finding)) }
+        if let stored = try modelContext.fetch(query).first {
+            let isOnlyRechecked = try stored.snapshot().differsOnlyInCheck(from: finding)
+            stored.update(from: finding)
+            // Nothing new but the time. Reads already show it, and it's saved along with the next entry, such as the one that ends
+            // each scan. Saved by itself, every such row would cost tens of kilobytes on every scan.
+            if isOnlyRechecked { return }
+        } else { modelContext.insert(StoredFinding(finding)) }
         try persist()
     }
 

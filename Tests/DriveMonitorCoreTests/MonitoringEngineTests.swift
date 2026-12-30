@@ -775,6 +775,82 @@ private final class TestClock: @unchecked Sendable {
         await fixture.engine.stop()
     }
 
+    @Test func aScanChecksAFileThatChangedAfterItsUpload() async throws {
+        let directory = try TestDirectory(); defer { directory.remove() }
+        let file = try directory.file("export.mp4", modified: Date().addingTimeInterval(-7200))
+        let fixture = try EngineFixture(directory: directory)
+        try await fixture.start()
+        try await fixture.engine.reconcile()
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: file.path)
+        try await fixture.engine.reconcile()
+        #expect(await fixture.runner.paths == [file.path, file.path])
+        await fixture.engine.stop()
+    }
+
+    @Test func scheduledScansLockOnlyFilesThatNeedACheck() async throws {
+        let directory = try TestDirectory(); defer { directory.remove() }
+        let storage = try TestDirectory(); defer { storage.remove() }
+        let locks = storage.url.appendingPathComponent("Locks")
+        let healthy = try directory.file("healthy.mp4", modified: Date().addingTimeInterval(-3600))
+        let resolved = try directory.file("resolved.mp4", modified: Date().addingTimeInterval(-3600))
+        let fixture = try EngineFixture(directory: directory, access: RepairAccess(lockRoot: locks))
+        try await fixture.start()
+        try await fixture.repository.upsert(try trackedRow(resolved, root: fixture.root, disposition: .resolved, confirmations: 2))
+        try await fixture.engine.reconcile()
+        #expect(await fixture.runner.paths == [healthy.path])
+        try FileManager.default.removeItem(at: locks) // the next lock creates this folder again
+        try await fixture.engine.reconcile()
+        #expect(!FileManager.default.fileExists(atPath: locks.path))
+        fixture.clock.advance(MonitoringEngine.uploadedCacheLifetime + 1)
+        try await fixture.engine.reconcile()
+        #expect(FileManager.default.fileExists(atPath: locks.path))
+        #expect(await fixture.runner.paths == [healthy.path, healthy.path])
+        await fixture.engine.stop()
+    }
+
+    @Test func anOpenRowIsCheckedEvenIfItsFileWasUploadedMomentsAgo() async throws {
+        let directory = try TestDirectory(); defer { directory.remove() }
+        let file = try directory.file("episode.mp4", modified: Date().addingTimeInterval(-3600))
+        let fixture = try EngineFixture(directory: directory)
+        try await fixture.start()
+        try await fixture.engine.reconcile()
+        #expect(await fixture.runner.paths.count == 1)
+        try await fixture.repository.upsert(try trackedRow(file, root: fixture.root, disposition: .actionable, confirmations: 2))
+        try await fixture.engine.reconcile()
+        #expect(await fixture.runner.paths.count == 2)
+        #expect(try await fixture.repository.findings().map(\.disposition) == [.resolved])
+        await fixture.engine.stop()
+    }
+
+    @Test func aScanClosesAnEarlierVersionsRowNextToAResolvedOne() async throws {
+        let directory = try TestDirectory(); defer { directory.remove() }
+        let file = try directory.file("episode.mp4", modified: Date().addingTimeInterval(-7200))
+        let fixture = try EngineFixture(directory: directory)
+        let earlier = try trackedRow(file, root: fixture.root, disposition: .actionable, confirmations: 2)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: file.path)
+        let current = try trackedRow(file, root: fixture.root, disposition: .resolved, confirmations: 2)
+        try await fixture.start()
+        try await fixture.repository.upsert(earlier)
+        try await fixture.repository.upsert(current)
+        try await fixture.engine.reconcile()
+        #expect(try await fixture.repository.finding(id: earlier.id)?.disposition == .sourceChanged)
+        #expect(try await fixture.repository.finding(id: current.id)?.disposition == .resolved)
+        #expect(await fixture.runner.paths.isEmpty)
+        await fixture.engine.stop()
+    }
+
+    @Test func aScanChecksAFileThatWentBackToAnEarlierVersion() async throws {
+        let directory = try TestDirectory(); defer { directory.remove() }
+        let file = try directory.file("episode.mp4", modified: Date().addingTimeInterval(-3600))
+        let fixture = try EngineFixture(directory: directory, permanentFailure: true)
+        try await fixture.start()
+        try await fixture.repository.upsert(try trackedRow(file, root: fixture.root, disposition: .sourceChanged, confirmations: 1))
+        try await fixture.engine.reconcile()
+        #expect(await fixture.runner.paths == [file.path])
+        #expect(try await fixture.repository.findings().map(\.disposition) != [.sourceChanged])
+        await fixture.engine.stop()
+    }
+
     @Test func anUnresponsiveProviderStopsTheScanWithoutRaisingAlerts() async throws {
         let directory = try TestDirectory(); defer { directory.remove() }
         for index in 0..<6 { _ = try directory.file("file\(index).mp4", modified: Date().addingTimeInterval(-3600)) }

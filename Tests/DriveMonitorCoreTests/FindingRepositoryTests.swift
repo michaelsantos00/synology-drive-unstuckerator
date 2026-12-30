@@ -52,6 +52,40 @@ import Testing
         #expect(try await repository.findings(matching: nil).first?.disposition == .ignored)
     }
 
+    @Test func aRecheckWithTheSameResultIsSavedWithTheNextEntry() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let repository = try FindingRepository(inMemory: false, storageDirectory: directory)
+        func saved() async throws -> [FindingSnapshot] {
+            try await FindingRepository(inMemory: false, storageDirectory: directory).findings()
+        }
+        func row(_ name: String, checked: TimeInterval) -> FindingSnapshot {
+            FindingSnapshot(id: UUID(), canonicalPath: "/fixture/media/\(name)", filename: name, rootIdentifier: UUID(), fileSize: 4096,
+                modificationDate: Date(timeIntervalSince1970: 1_800_000_000), firstDetectedAt: Date(timeIntervalSince1970: 1_800_000_000),
+                lastCheckedAt: Date(timeIntervalSince1970: 1_800_000_000 + checked), providerState: "Excluded from sync",
+                confirmationCount: 0, attemptCount: 0, disposition: .compatibilityBlocked)
+        }
+        let first = row("first.mp4", checked: 0), second = row("second.mp4", checked: 1)
+        try await repository.upsert(first)
+        try await repository.upsert(second)
+        #expect(try await saved() == [second, first])
+
+        var checked = first
+        checked.lastCheckedAt += 300
+        checked.rawDiagnostic = "The same answer in other words"
+        try await repository.upsert(checked)
+        #expect(try await repository.findings() == [checked, second]) // reads show it at once, in the right order
+        #expect(try await repository.findings(at: first.canonicalPath) == [checked])
+        #expect(try await saved() == [second, first])
+        try await repository.append(ActivityEvent(id: UUID(), timestamp: Date(), kind: .scan, summary: "Recent-file scan completed."))
+        #expect(try await saved() == [checked, second])
+
+        checked.lastCheckedAt += 300
+        checked.disposition = .ignored
+        try await repository.upsert(checked)
+        #expect(try await saved() == [checked, second]) // anything else is saved right away
+    }
+
     @Test func testOnDiskStoreStaysOutsideCloudStorage() throws {
         let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -159,6 +159,8 @@ A fifth review found one gap left in the second of these. For a file in a folder
 
 Found afterwards, in macOS's resource reports about the installed version: comparing or exporting a file kept all of its contents in memory, so a repair or restore needed as much memory as the file is large. Each block is now released before the next one is read.
 
+Also from those reports: the app could write more to disk than the 2 GB a day macOS considers normal. Every scheduled scan wrote and removed a lock file for each recent file, thousands of them every five minutes, and saved every row it had only checked again. Both now happen only when there is something to do or to say.
+
 The tests were checked by removing one safety check at a time. One of 173 removals stays unnoticed. It needs an edit in the middle of a read.
 
 ## Left as is, by policy
