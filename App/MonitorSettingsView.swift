@@ -335,7 +335,7 @@ public struct MonitorSettingsView: View {
             Section("Git Folders") {
                 VStack(alignment: .leading, spacing: 5) {
                     Button("Add Folders…") { model.chooseGitRecoveryFolder() }
-                    Text("Select folders or drop them here from Finder. Each folder includes its current and future repositories.")
+                    Text("Select folders or drop them here from Finder. Each folder includes its current and future repositories. Git Sync works in folders Synology Drive keeps fully on this Mac, not in on-demand folders.")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -412,6 +412,7 @@ public struct MonitorSettingsView: View {
         }
         .frame(width: 680, height: 640)
         .onAppear { model.dismissGitFolderAddition() }
+        .task(id: model.gitRecovery.settings.roots + model.gitRecovery.settings.repositories) { await model.refreshGitFolderCoverage() }
         .sheet(item: $gitSearch) { search in
             GitRepositoryChooser(search: search, model: model) {
                 if gitSearch?.id == search.id { gitSearch = nil }
@@ -431,6 +432,9 @@ public struct MonitorSettingsView: View {
                 if let coveringFolder {
                     Text("Also covered by \(URL(fileURLWithPath: coveringFolder).lastPathComponent)")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                if let problem = model.gitFolderCoverage[path]?.problem {
+                    GitCoverageWarning(text: "Git Sync can’t help here. \(problem)").font(.caption)
                 }
             }
             Spacer()

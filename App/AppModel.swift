@@ -46,6 +46,7 @@ public struct MonitorCallbacks {
     public var addGitRecoveryFolders: (([URL], Bool) async throws -> (GitSyncRecoverySnapshot, GitFolderAddition))?
     public var removeGitRecoveryRoot: ((String) async throws -> GitSyncRecoverySnapshot)?
     public var removeGitRecoveryRepository: ((String) async throws -> GitSyncRecoverySnapshot)?
+    public var gitFolderCoverage: (([String]) async -> [String: GitFolderCoverage])?
     /// Files that are empty on this Mac but not on the NAS. Progress arrives through `applyEmptiedFiles`.
     public var restoreEmptiedFiles: (([String], URL?) async -> Void)?
     public var cancelEmptiedFileRestores: (([String]?) async -> Void)?
@@ -135,6 +136,7 @@ public final class AppModel {
     public private(set) var gitRecovery = GitSyncRecoverySnapshot()
     public private(set) var savingGitRecovery = false
     public private(set) var gitFolderAddition: GitFolderAddition?
+    public private(set) var gitFolderCoverage: [String: GitFolderCoverage] = [:]
     public private(set) var emptiedFiles = EmptiedFilesSnapshot()
     /// What was restored since the last notification about it.
     @ObservationIgnored private var restoredSummaries: [String] = []
@@ -615,6 +617,17 @@ public final class AppModel {
     }
 
     func dismissGitFolderAddition() { gitFolderAddition = nil }
+
+    /// Settings calls this whenever it shows the folders or they change. A call for an older list ends up cancelled.
+    func refreshGitFolderCoverage() async {
+        let coverage = await gitFolderCoverage(of: gitRecovery.settings.roots + gitRecovery.settings.repositories)
+        if !Task.isCancelled { gitFolderCoverage = coverage }
+    }
+
+    func gitFolderCoverage(of paths: [String]) async -> [String: GitFolderCoverage] {
+        guard !paths.isEmpty, let load = callbacks.gitFolderCoverage else { return [:] }
+        return await load(paths)
+    }
 
     public func setGitRecoveryEnabled(_ enabled: Bool) {
         guard let run = callbacks.setGitRecoveryEnabled else { return }

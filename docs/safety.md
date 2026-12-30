@@ -77,7 +77,7 @@ These rules are part of the product. They are not suggestions.
 - Do not run `fileproviderctl repair` or `fileproviderctl check`.
 - Do not signal `fileproviderd`, `cloud-drive-eventd`, or any Synology process. `cloud-drive-eventd` is setuid root.
 - Do not edit Synology's SQLite databases or File Provider caches.
-- Do not open Synology's databases either: SQLite may write to a database it opens. Clone the database and its log on the same volume, make sure the database did not change meanwhile, read the clone, and delete it. This covers the file records and the list of synced folders.
+- Do not open Synology's databases either: SQLite may write to a database it opens. Clone the database and its log on the same volume, make sure the database did not change meanwhile, read the clone, and delete it. This covers the file records and the list of synced folders, which Git Sync's settings also use.
 - Do not add this source repository as a watched root.
 
 ## Disk space

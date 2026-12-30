@@ -32,7 +32,7 @@ Monitoring is automatic. **Fix** stays visible while a file is being checked, wi
 ## Requirements
 
 - macOS 15 or later. Native controls adapt to system appearance and accessibility settings.
-- The Synology Drive client, with the folder available as a File Provider volume under `~/Library/CloudStorage` for upload repair. Git Sync can also protect classic Synology Drive sync folders elsewhere, such as `/Volumes/1TB/Code`.
+- The Synology Drive client, with the folder available as a File Provider volume under `~/Library/CloudStorage` for upload repair. Git Sync works in classic sync folders, which Synology Drive keeps fully on the Mac, such as `/Volumes/1TB/Code`. It can't help in on-demand folders.
 - Swift 6.2 or later and a macOS SDK supporting macOS 15 to build from source.
 
 The app is a menu-bar item. It is not sandboxed and it is not distributed through the App Store. It does not phone home.
@@ -96,7 +96,7 @@ Use **Settings → General** for opening at login, notifications, monitoring, au
 
 Synology Drive can repeatedly fail to replace a Git object, pack, or commit graph because Git creates those files read-only (`0444`). This is a classic sync permission loop, not the File Provider `-2005` condition that **Fix** handles.
 
-1. Open **Settings → Git Sync** and turn on **Repair Git permission loops**. Choose how much of your folder tree to cover. Git Sync can use a Synology folder on an external drive as well as one under `~/Library/CloudStorage`.
+1. Open **Settings → Git Sync** and turn on **Repair Git permission loops**. Choose how much of your folder tree to cover. The folder can be on an external drive, but it must be one Synology Drive keeps fully on this Mac. The folders under `~/Library/CloudStorage` sync on demand: macOS's File Provider handles them, and the error Git Sync looks for isn't reported there. Settings says so on each chosen folder where Git Sync can't help.
    - **Add Folders…** covers all current and future repositories under each folder. Select several folders together in the picker or drop them from Finder on the **Add Folders…** row. For example, add your Code folder once to cover every project cloned beneath it.
    - **Find Repositories…** scans a directory you choose. Search the relative paths, select the repositories you want, then click **Add Selected**. Each selection covers that repository’s own Git objects and those of its submodules. Other repositories nested in it can be selected separately. The scan identifies working directories with a local `.git/objects` store and skips symbolic links and the `.git` pointer files of submodules and linked worktrees, whose objects are stored in the main repository.
 2. The app watches Synology Drive's active `daemon.log` for repeated `locked/no permission` errors on one exact path. A single error is not enough to act.

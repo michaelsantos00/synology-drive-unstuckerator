@@ -8,6 +8,7 @@ public final class MonitorSession {
     private let engine: MonitoringEngine
     private let gitRecovery: GitSyncRecoveryService?
     private let gitRecoveryError: String?
+    private let catalog: SynologyCatalog?
     private let emptiedFiles: EmptiedFileService?
     private let emptiedFilesError: String?
     private let progress = RepairProgress()
@@ -35,6 +36,7 @@ public final class MonitorSession {
         do {
             let store = try EmptiedFileStore(root: support.appendingPathComponent("EmptiedFiles", isDirectory: true))
             let catalog = SynologyCatalog(scratch: store.readingFolder)
+            self.catalog = catalog
             emptiedFiles = EmptiedFileService(store: store, access: access, catalog: catalog) {
                 guard !UserDefaults.standard.bool(forKey: "monitoringPaused") else { return nil }
                 return try? await repository.roots().filter(\.enabled).map(\.path)
@@ -42,6 +44,7 @@ public final class MonitorSession {
             emptiedFilesError = nil
         } catch {
             // Independent as well: upload repair works without it.
+            catalog = nil
             emptiedFiles = nil
             emptiedFilesError = error.localizedDescription
         }
@@ -140,6 +143,10 @@ public final class MonitorSession {
             callbacks.addGitRecoveryFolders = { _, _ in throw MonitoringError.blocked(reason: reason) }
             callbacks.removeGitRecoveryRoot = { _ in throw MonitoringError.blocked(reason: reason) }
             callbacks.removeGitRecoveryRepository = { _ in throw MonitoringError.blocked(reason: reason) }
+        }
+        callbacks.gitFolderCoverage = { [catalog] paths in
+            let tasks = try? await offMainActor { try catalog?.tasks() }
+            return Dictionary(uniqueKeysWithValues: Set(paths).map { ($0, GitFolderCoverage.of($0, tasks: tasks)) })
         }
         if let emptiedFiles = self.emptiedFiles {
             callbacks.restoreEmptiedFiles = { ids, source in await emptiedFiles.restore(ids, from: source) }

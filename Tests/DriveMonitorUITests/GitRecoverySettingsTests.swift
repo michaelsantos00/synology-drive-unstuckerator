@@ -177,6 +177,50 @@ import DriveMonitorCore
         #expect(model.gitRecovery.settings.isEnabled)
     }
 
+    @Test func foldersGitSyncCannotHelpAreMarked() async {
+        let coverage: [String: GitFolderCoverage] = ["/Volumes/1TB/Code": .synced, "/Users/me/Drive/Code": .onDemand,
+                                                     "/Users/me/Projects": .notSynced, "/Volumes/Away": .unknown]
+        var asked: [[String]] = []
+        var callbacks = MonitorCallbacks()
+        callbacks.gitFolderCoverage = { paths in
+            asked.append(paths)
+            return coverage.filter { paths.contains($0.key) }
+        }
+        let model = AppModel(callbacks: callbacks)
+        await model.refreshGitFolderCoverage()
+        #expect(asked.isEmpty && model.gitFolderCoverage.isEmpty)
+        model.applyGitRecovery(.init(settings: .init(roots: ["/Users/me/Projects", "/Volumes/1TB/Code"],
+                                                     repositories: ["/Users/me/Drive/Code", "/Volumes/Away"])))
+        await model.refreshGitFolderCoverage()
+        #expect(asked.map(Set.init) == [Set(coverage.keys)])
+        #expect(model.gitFolderCoverage == coverage)
+        // Only what is known to be out of reach gets a warning.
+        #expect(Set(coverage.filter { $0.value.problem != nil }.keys) == ["/Users/me/Drive/Code", "/Users/me/Projects"])
+    }
+
+    @Test func addingAFolderOutOfReachSaysSo() {
+        let coverage: [String: GitFolderCoverage] = ["/a/Code": .synced, "/b/Code": .onDemand, "/c/Old": .notSynced]
+        func warning(_ added: String...) -> String? {
+            GitFolderAddition(added: added, covered: ["/b/Code/App": "/b/Code"]).warning(coverage: coverage)
+        }
+        #expect(warning() == nil && warning("/a/Code") == nil && warning("/not/looked/up/yet") == nil)
+        #expect(warning("/a/Code", "/b/Code") == "Git Sync can’t help in Code. Synology Drive syncs this folder on demand.")
+        #expect(warning("/c/Old") == "Git Sync can’t help in Old. Synology Drive isn’t syncing this folder on this Mac.")
+        #expect(warning("/a/Code", "/b/Code", "/c/Old") == "Git Sync can’t help in 2 of these folders. The list above says why.")
+    }
+
+    @Test func aLookupForAnOlderFolderListChangesNothing() async {
+        var callbacks = MonitorCallbacks()
+        callbacks.gitFolderCoverage = { paths in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return Dictionary(uniqueKeysWithValues: paths.map { ($0, .notSynced) })
+        }
+        let model = AppModel(callbacks: callbacks)
+        model.applyGitRecovery(.init(settings: .init(roots: ["/Volumes/1TB/Code"])))
+        await Task { await model.refreshGitFolderCoverage() }.value
+        #expect(model.gitFolderCoverage.isEmpty)
+    }
+
     private func settleGitSave(_ model: AppModel) async throws {
         for _ in 0..<200 {
             if !model.savingGitRecovery { return }
