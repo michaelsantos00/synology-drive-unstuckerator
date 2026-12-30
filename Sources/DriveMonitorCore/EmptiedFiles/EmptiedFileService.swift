@@ -28,10 +28,23 @@ public actor EmptiedFileService {
     private var isChecking = false
 
     private var queue: [(file: EmptiedFile, source: URL?)] = []
-    private var active: (file: EmptiedFile, task: Task<EmptiedFileRestorer.Outcome, Error>)?
+    private var active: (file: EmptiedFile, task: Task<Void, Never>)?
     private var step: EmptiedFileStep?
     private var failures: [String: String] = [:]
     private var worker: Task<Void, Never>?
+    private var isSettling = false
+
+    /// What this launch knows about the restore on record.
+    private struct Pending {
+        /// Each of these goes into the history once, although cleaning up may take many tries.
+        enum Fact: Hashable { case isBack, isUndone, isOpenElsewhere, isUnfinished, left(EmptiedFileNote) }
+
+        var workFolder: String?
+        /// How it ended. Nil when it was interrupted.
+        var attempt: Result<EmptiedFileRestorer.Outcome, Error>?
+        var told: Set<Fact> = []
+    }
+    private var pending = Pending()
 
     private var loop: Task<Void, Never>?
     private var isShuttingDown = false
@@ -74,8 +87,11 @@ public actor EmptiedFileService {
         queue.removeAll()
         active?.task.cancel()
         // An unreachable server can hold a read for minutes. If this runs out, the next launch finishes the cleanup.
-        for _ in 0..<50 where worker != nil { try? await Task.sleep(for: .milliseconds(100)) }
+        for _ in 0..<50 where isBusy { try? await Task.sleep(for: .milliseconds(100)) }
     }
+
+    /// Whether something is being restored or cleaned up. Files can also wait while nothing is.
+    var isBusy: Bool { worker != nil || isSettling }
 
     public func snapshot() -> EmptiedFilesSnapshot {
         let ignored = Set(store.state.ignored.map(\.version))
@@ -98,6 +114,8 @@ public actor EmptiedFileService {
         isChecking = true
         defer { isChecking = false }
         await settleUnfinished()
+        // The others may have waited for that one.
+        if store.state.active == nil { startWorker() }
         guard let watched = await watchedFolders() else { return }
         do {
             let isSearch = searching || system.now() >= nextSearch
@@ -224,7 +242,7 @@ public actor EmptiedFileService {
             failures[id] = nil
             queue.append((file, source))
         }
-        if worker == nil, !queue.isEmpty, !isShuttingDown { worker = Task { await self.work() } }
+        startWorker()
         await emitSnapshot()
     }
 
@@ -237,68 +255,161 @@ public actor EmptiedFileService {
 
     // MARK: - Restoring
 
+    private func startWorker() {
+        if worker == nil, !queue.isEmpty, !isShuttingDown { worker = Task { await self.work() } }
+    }
+
     private func work() async {
-        while !queue.isEmpty, !isShuttingDown {
+        while !isShuttingDown {
             await settleUnfinished()
-            guard !queue.isEmpty else { break }
+            // Until the last restore is cleaned up, its record is needed. The next check goes on with the queue.
+            guard store.state.active == nil, !queue.isEmpty, !isShuttingDown else { break }
             let (file, source) = queue.removeFirst()
             // It may have its contents again by now.
             guard files[file.id] != nil else { continue }
-            let restorer = restorer, access = access
-            let task = Task {
-                try await access.withAccess(to: file.path) {
-                    try await restorer.restore(file, from: source) { [weak self] step in await self?.report(step) }
-                }
-            }
+            let task = Task { await self.run(file, from: source) }
             active = (file, task)
             await emitSnapshot()
-            let result = await task.result
+            await task.value
             active = nil
             step = nil
-            switch result {
-            case .success(let outcome):
-                files[file.id] = nil
-                await emit(.recovery, "Restored “\(file.filename)”.", details: Self.details(outcome, file))
-            case .failure(is CancellationError): break
-            case .failure(let error):
-                failures[file.id] = error.localizedDescription
-                await emit(.requeueFailed, "“\(file.filename)” couldn’t be restored.", details: "\(file.path)\n\(error.localizedDescription)")
-            }
-            await emitSnapshot()
         }
         worker = nil
+        await emitSnapshot()
     }
 
-    private static func details(_ outcome: EmptiedFileRestorer.Outcome, _ file: EmptiedFile) -> String {
-        let note = switch outcome {
-        case .downloaded: "macOS downloaded its contents."
-        case .replaced(isConfirmed: true): "A new copy with the same contents replaced the empty file."
-        case .replaced(isConfirmed: false): "A new copy with the same contents replaced the empty file. macOS hasn’t passed its name on to Synology Drive yet."
-        }
-        return "\(file.path)\n\(note)"
-    }
-
-    /// Finishes or undoes the restore a crash or a missing folder interrupted.
-    private func settleUnfinished() async {
-        guard active == nil, let record = store.state.active else { return }
-        let name = record.file.filename, wasReported = unfinished != nil
-        unfinished = nil
+    private func run(_ file: EmptiedFile, from source: URL?) async {
+        let restorer = restorer
         do {
-            switch try restorer.settle(record) {
-            case .finished: await emit(.recovery, "Finished restoring “\(name)” after an interruption.", details: record.file.path)
-            case .undone: await emit(.requeueFailed, "An interrupted restore of “\(name)” was undone.", details: "\(record.file.path)\nThe file wasn’t changed.")
-            case .waiting:
-                unfinished = "The restore of “\(name)” will be finished when “\(URL(fileURLWithPath: record.syncedFolder).lastPathComponent)” is available again."
+            try await access.withAccess(to: file.path) {
+                let attempt: Result<EmptiedFileRestorer.Outcome, Error>
+                do {
+                    attempt = .success(try await restorer.restore(file, from: source) { [weak self] step in await self?.report(step) })
+                } catch {
+                    attempt = .failure(Task.isCancelled ? CancellationError() : error)
+                }
+                await self.conclude(file, after: attempt)
             }
         } catch {
-            let details = "\(record.file.path)\n\(error.localizedDescription)"
-            guard store.state.active != nil else {
-                return await emit(.requeueFailed, "An interrupted restore of “\(name)” needs a look.", details: details)
-            }
-            // It's tried again at every check. Only the first failure goes into the history.
-            unfinished = "The restore of “\(name)” couldn’t be finished yet. It’s tried again every minute. \(error.localizedDescription)"
-            if !wasReported { await emit(.requeueFailed, "The restore of “\(name)” couldn’t be finished yet.", details: details) }
+            // Something else is working on this file, so nothing was started.
+            await tellFailure(file, error)
         }
+    }
+
+    /// Finishes or undoes a restore that a crash, a missing folder, or an app with the file open interrupted.
+    private func settleUnfinished() async {
+        guard active == nil, !isSettling else { return }
+        guard let record = store.state.active else {
+            // Another copy of this app finished it.
+            unfinished = nil
+            return
+        }
+        isSettling = true
+        defer { isSettling = false }
+        do {
+            try await access.withAccess(to: record.file.path) { try await self.settleAgain(record) }
+        } catch RepairAccessError.busy {
+            unfinished = "The restore of “\(record.file.filename)” will be finished when nothing else is working on that file."
+        } catch {
+            unfinished = "The restore of “\(record.file.filename)” couldn’t be finished yet. It’s tried again every minute. \(error.localizedDescription)"
+        }
+        await emitSnapshot()
+    }
+
+    private func settleAgain(_ record: EmptiedFileRestore) async throws {
+        // Only with the lease is it certain that no other copy of this app is working on it.
+        guard let current = try store.reload().active, current.workFolder == record.workFolder else {
+            unfinished = nil
+            return
+        }
+        if pending.workFolder != current.workFolder { pending = Pending(workFolder: current.workFolder) }
+        await cleanUp(current.file, current)
+    }
+
+    private func conclude(_ file: EmptiedFile, after attempt: Result<EmptiedFileRestorer.Outcome, Error>) async {
+        // Without a record it ended before there was anything to clean up. Another copy of this app may have one for another file.
+        let record = store.state.active.flatMap { $0.file.path == file.path ? $0 : nil }
+        pending = Pending(workFolder: record?.workFolder, attempt: attempt)
+        await cleanUp(file, record)
+    }
+
+    /// Needs the lease for the file. Canceling a restore doesn't stop its cleanup.
+    private func cleanUp(_ file: EmptiedFile, _ record: EmptiedFileRestore?) async { await Task { await self.settle(file, record) }.value }
+
+    /// The result goes into the history before the restore is forgotten, so that a crash in between can't lose it.
+    private func settle(_ file: EmptiedFile, _ record: EmptiedFileRestore?) async {
+        let name = file.filename
+        do {
+            let settlement: EmptiedFileRestorer.Settlement
+            if let record { settlement = try await restorer.settle(record) }
+            else if case .success? = pending.attempt { settlement = .finished([]) }
+            else { settlement = .undone([]) }
+            switch settlement {
+            case .finished(let notes):
+                await tellReturn(file)
+                await tell(notes, about: file)
+            case .undone(let notes):
+                await tellEnd(file, notes)
+                await tell(notes, about: file)
+            case .folderMissing:
+                let folder = record.map { URL(fileURLWithPath: $0.syncedFolder).lastPathComponent } ?? ""
+                unfinished = "The restore of “\(name)” will be finished when “\(folder)” is available again."
+                return
+            case .openElsewhere:
+                await tellReturn(file)
+                let advice = "Close it in that app. Anything saved there will be kept beside the restored file, and other restores wait until then."
+                unfinished = "“\(name)” is restored, but an app still has the old, empty version open. \(advice)"
+                await tell(.isOpenElsewhere, .findingDetected, "An app still has the old, empty “\(name)” open.", details: "\(file.path)\n\(advice)")
+                return
+            }
+            if let record { try store.finish(record) }
+            unfinished = nil
+        } catch {
+            let isBack = store.state.active?.phase == .placed
+            if isBack { await tellReturn(file) }
+            let summary = isBack ? "“\(name)” is restored, but the cleanup isn’t finished yet." : "The restore of “\(name)” couldn’t be finished yet."
+            unfinished = "\(summary) It’s tried again every minute. \(error.localizedDescription)"
+            await tell(.isUnfinished, isBack ? .findingDetected : .requeueFailed, summary, details: "\(file.path)\n\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Telling the result
+
+    private func tellReturn(_ file: EmptiedFile) async {
+        files[file.id] = nil
+        failures[file.id] = nil
+        let note = switch pending.attempt {
+        case .success(.downloaded)?: "macOS downloaded its contents."
+        case .success(.replaced(isConfirmed: false))?:
+            "A new copy with the same contents replaced the empty file. macOS hasn’t passed its name on to Synology Drive yet."
+        default: "A new copy with the same contents replaced the empty file."
+        }
+        let summary = pending.attempt == nil ? "Finished restoring “\(file.filename)” after an interruption." : "Restored “\(file.filename)”."
+        await tell(.isBack, .recovery, summary, details: "\(file.path)\n\(note)")
+    }
+
+    /// For a restore that changed nothing.
+    private func tellEnd(_ file: EmptiedFile, _ notes: [EmptiedFileNote]) async {
+        guard pending.told.insert(.isUndone).inserted else { return }
+        switch pending.attempt {
+        case .failure(is CancellationError)?: break
+        case .failure(let error)?: await tellFailure(file, error, notes)
+        default: await emit(.requeueFailed, "An interrupted restore of “\(file.filename)” was undone.", details: "\(file.path)\nThe file wasn’t changed.")
+        }
+    }
+
+    private func tellFailure(_ file: EmptiedFile, _ error: Error, _ notes: [EmptiedFileNote] = []) async {
+        failures[file.id] = ([error.localizedDescription] + notes.map(\.text)).joined(separator: " ")
+        await emit(.requeueFailed, "“\(file.filename)” couldn’t be restored.", details: "\(file.path)\n\(error.localizedDescription)")
+    }
+
+    private func tell(_ notes: [EmptiedFileNote], about file: EmptiedFile) async {
+        for note in notes { await tell(.left(note), .findingDetected, note.summary(for: file.filename), details: "\(file.path)\n\(note.text)") }
+    }
+
+    private func tell(_ fact: Pending.Fact, _ kind: ActivityKind, _ summary: String, details: String) async {
+        guard pending.told.insert(fact).inserted else { return }
+        await emit(kind, summary, details: details)
     }
 
     private func report(_ step: EmptiedFileStep) async {

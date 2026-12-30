@@ -67,7 +67,7 @@ public struct EmptiedFilesSnapshot: Equatable, Sendable {
     public var failures: [String: String]
     /// Set when Synology Drive's records can't be read, so an empty list doesn't mean every file is fine.
     public var problem: String?
-    /// Why an interrupted restore isn't finished yet. Its file may be missing from its folder until then.
+    /// Why a restore isn't finished yet. Its file may be missing from its folder until then, and no other restore starts.
     public var unfinished: String?
     public var lastChecked: Date?
 
@@ -96,9 +96,6 @@ public enum EmptiedFileError: Error, LocalizedError, Equatable {
     case timedOut(String)
     case notUploaded
     case notKept
-    case copyLeftBehind(String)
-    case nameTaken(String)
-    case savedMeanwhile(String)
     case storage(String)
 
     public var errorDescription: String? {
@@ -113,10 +110,30 @@ public enum EmptiedFileError: Error, LocalizedError, Equatable {
         case .timedOut(let step): "\(step) Nothing was changed. Try again later."
         case .notUploaded: "Synology Drive couldn’t upload a new copy after three tries. Nothing was changed. Try again later."
         case .notKept: "macOS emptied three new copies of this file as well. Nothing was changed, and the file on the NAS is fine."
-        case .copyLeftBehind(let name): "The temporary copy “\(name)” was changed or couldn’t be removed, so it’s still beside the file. Check it before you delete it."
-        case .nameTaken(let name): "Another file took this file’s name during the restore. The restored contents are beside it, in “\(name)”."
-        case .savedMeanwhile(let name): "The file has its old contents back, but an app saved to it during the restore. What it saved is beside it, in “\(name)”."
         case .storage(let reason): reason
+        }
+    }
+}
+
+/// Something a restore leaves beside the file, because removing it could lose someone's work.
+enum EmptiedFileNote: Hashable, Sendable {
+    case copyLeftBehind(String)
+    case nameTaken(String)
+    case savedMeanwhile(String)
+
+    func summary(for file: String) -> String {
+        switch self {
+        case .copyLeftBehind: "A temporary copy is still beside “\(file)”."
+        case .nameTaken: "“\(file)” was restored under another name."
+        case .savedMeanwhile: "An app saved to “\(file)” during its restore."
+        }
+    }
+
+    var text: String {
+        switch self {
+        case .copyLeftBehind(let name): "The temporary copy “\(name)” was changed, is in use, or couldn’t be removed. Check it before you delete it."
+        case .nameTaken(let name): "Another file took its name during the restore. The restored contents are beside it, in “\(name)”."
+        case .savedMeanwhile(let name): "The restored file has the old contents. What the app saved is beside it, in “\(name)”."
         }
     }
 }

@@ -1,16 +1,26 @@
+import Darwin
 import Foundation
 
-/// One restore, written down before each move so a crash can't leave the file missing or a copy unexplained.
+/// One restore, written down before each move so a crash can't leave the file missing or another file unexplained.
 struct EmptiedFileRestore: Codable, Equatable, Sendable {
     enum Phase: String, Codable, Sendable {
         /// Nothing is in the synced folder yet.
         case staging
         /// A copy may be beside the original.
         case published
-        /// The original may already have been set aside. Its name must go to the copy, never back to the empty file.
+        /// The original may already have been set aside. Its name must go to the contents, never back to the empty file.
         case placing
-        /// The copy has the original's name.
+        /// The contents are where `copy` says. What happens to them from now on is the user's.
         case placed
+    }
+
+    /// A file this restore put into the synced folder. The inode tells it from any other file under that name.
+    struct Copy: Codable, Equatable, Sendable {
+        var path: String
+        var inode: UInt64
+
+        var url: URL { URL(fileURLWithPath: path) }
+        var name: String { url.lastPathComponent }
     }
 
     var file: EmptiedFile
@@ -19,14 +29,16 @@ struct EmptiedFileRestore: Codable, Equatable, Sendable {
     var phase = Phase.staging
     /// A folder outside the synced one. It keeps the checked contents until the file is back.
     var workFolder: String
-    var copyPath: String?
-    var copyInode: UInt64?
+    var copy: Copy?
+    /// A copy that recovery couldn't use, so it took the work folder's contents instead. It still has to be removed.
+    var replacedCopy: Copy?
+    /// Where something goes that an app saved to the old file after the swap.
+    var savedPath: String?
     /// The SHA-256 of the contents being restored.
     var digest: String?
 
     var stagedURL: URL { URL(fileURLWithPath: workFolder).appendingPathComponent("Contents") }
     var setAsideURL: URL { URL(fileURLWithPath: workFolder).appendingPathComponent("Original") }
-    var copyURL: URL? { copyPath.map { URL(fileURLWithPath: $0) } }
 }
 
 /// Which files were ignored or announced, and the one restore in progress. Separate from the upload repairs' records:
@@ -41,7 +53,7 @@ public final class EmptiedFileStore: @unchecked Sendable {
 
     public let root: URL
     private let lock = NSLock()
-    private var saved: State
+    private var saved = State()
 
     /// Fails when the saved state can't be read. A restore it describes might be unfinished, so none may start then.
     public init(root: URL) throws {
@@ -51,49 +63,72 @@ public final class EmptiedFileStore: @unchecked Sendable {
         // Links are only resolved in a path that exists.
         guard root.resolvingSymlinksInPath().path == root.path else { throw misplaced }
         self.root = root
-        let url = root.appendingPathComponent("State.json")
-        do { saved = FileManager.default.fileExists(atPath: url.path) ? try JSONDecoder().decode(State.self, from: Data(contentsOf: url)) : State() }
-        catch { throw EmptiedFileError.storage("The restore record at \(url.path) couldn’t be read.") }
+        try reload()
     }
 
     var state: State { lock.withLock { saved } }
     /// Private copies of Synology's records are read here.
     public var readingFolder: URL { root.appendingPathComponent("Reading", isDirectory: true) }
     private var workRoot: URL { root.appendingPathComponent("Work", isDirectory: true) }
+    private var stateURL: URL { root.appendingPathComponent("State.json") }
 
-    func update(_ change: (inout State) -> Void) throws {
+    /// Reads the saved state again. Another copy of this app may have changed it.
+    @discardableResult func reload() throws -> State {
         try lock.withLock {
+            saved = try read()
+            return saved
+        }
+    }
+
+    private func read() throws -> State {
+        guard FileManager.default.fileExists(atPath: stateURL.path) else { return saved }
+        do { return try JSONDecoder().decode(State.self, from: Data(contentsOf: stateURL)) }
+        catch { throw EmptiedFileError.storage("The restore record at \(stateURL.path) couldn’t be read.") }
+    }
+
+    func update(_ change: (inout State) throws -> Void) throws {
+        try lock.withLock {
+            // Held until the change is written, so another copy of this app can't write in between.
+            let turn = open(root.appendingPathComponent("State.lock").path, O_CREAT | O_RDWR | O_EXLOCK | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard turn >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { close(turn) }
+            saved = try read()
             var changed = saved
-            change(&changed)
+            try change(&changed)
             guard changed != saved else { return }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
-            let url = root.appendingPathComponent("State.json")
-            try DurableFile.write(encoder.encode(changed), to: url)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try DurableFile.write(encoder.encode(changed), to: stateURL)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateURL.path)
             saved = changed
         }
     }
 
     func begin(_ file: EmptiedFile, in syncedFolder: String) throws -> EmptiedFileRestore {
-        guard state.active == nil else { throw EmptiedFileError.storage("Another restore hasn’t finished yet.") }
         let folder = workRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let record = EmptiedFileRestore(file: file, syncedFolder: syncedFolder, workFolder: folder.path)
-        try update { $0.active = record }
+        try update { state in
+            guard state.active == nil else { throw EmptiedFileError.storage("Another restore hasn’t finished yet.") }
+            state.active = record
+        }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return record
     }
 
     func save(_ record: EmptiedFileRestore) throws { try update { $0.active = record } }
 
+    /// Forgets a restore that is settled. Until this, a crash can't lose its result, so the user has to know it first.
     func finish(_ record: EmptiedFileRestore) throws {
-        try update { $0.active = nil }
+        try update { if $0.active?.workFolder == record.workFolder { $0.active = nil } }
         try? FileManager.default.removeItem(atPath: record.workFolder)
     }
 
-    /// Clears out folders a crash left behind. Only call it when no restore is unfinished.
+    /// Clears out folders a crash left behind, unless a restore is unfinished.
     func removeLeftovers() {
-        guard state.active == nil else { return }
-        for folder in [workRoot, readingFolder] { try? FileManager.default.removeItem(at: folder) }
+        // Inside an update no other copy of this app can begin a restore, which would need its folder.
+        try? update { state in
+            guard state.active == nil else { return }
+            for folder in [workRoot, readingFolder] { try? FileManager.default.removeItem(at: folder) }
+        }
     }
 }

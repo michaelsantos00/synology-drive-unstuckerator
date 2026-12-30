@@ -311,8 +311,10 @@ public final class AppModel {
     public func queueFindings(_ queue: FindingQueue) -> [FindingSnapshot] { queueSnapshots[queue] ?? [] }
     /// Files waiting for a decision, in either list.
     public var badgeCount: Int { attentionFindings.count + emptiedFilesToReview }
-    /// Empty files no restore is running or waiting for.
-    public var emptiedFilesToReview: Int { emptiedFiles.files.count { !emptiedFiles.isRestoring($0.id) } }
+    /// Empty files no restore is running for or will get to on its own. When none is running, the waiting ones are held up by the last one.
+    public var emptiedFilesToReview: Int {
+        emptiedFiles.activeID == nil ? emptiedFiles.files.count : emptiedFiles.files.count { !emptiedFiles.isRestoring($0.id) }
+    }
     public var rootAvailabilityText: String? {
         let names = watchedRoots.filter { $0.enabled && unavailableRootIDs.contains($0.id) }.map(\.displayName)
         return names.isEmpty ? nil : "Waiting for folder access: " + names.joined(separator: ", ") + ". Monitoring will retry automatically."
@@ -706,7 +708,12 @@ public final class AppModel {
         applyEventUpdate([event])
         if event.kind == .recovery { restoredSummaries.append(event.summary) }
         else if desktopNotificationsEnabled {
-            notifyAboutEmptiedFiles(event.kind == .findingConfirmed ? "Empty on this Mac" : "Restore stopped", event.summary)
+            let title = switch event.kind {
+            case .findingConfirmed: "Empty on this Mac"
+            case .findingDetected: "A file needs a look"
+            default: "Restore stopped"
+            }
+            notifyAboutEmptiedFiles(title, event.summary)
         }
     }
 

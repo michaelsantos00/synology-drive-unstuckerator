@@ -119,13 +119,13 @@ A project on an on-demand folder had 27 files of 0 bytes whose NAS copies were i
 - A new item's record can be wrong too. It happened to a few of this app's own repaired files, and to none of about 22 copies made by hand. Neither `evaluate` nor the size on disk shows it, which is why a restore clears its copy and downloads it again before the swap.
 - Files that still have their contents can have the wrong size on record. The app cannot see this: only macOS's own File Provider database shows it, and reading that needs Full Disk Access.
 
-Verified live, read-only: the search went through three on-demand folders with about 3 million files and listed two, both empty here with contents on record at Synology. It took 0.7 to 61 seconds a folder. An app without Full Disk Access can read Synology's records.
+Verified live, read-only: the search went through three on-demand folders with about 3 million files and listed two, both empty here with contents on record at Synology. It took 0.7 to 61 seconds a folder. An app without Full Disk Access can read Synology's records. Asking under file coordination to delete an online-only file does not download it (one file tried, not deleted), so removing a cleared copy stays quick.
 
-Not verified live: `EmptiedFileRestorer` itself. Its steps match the ones done by hand, and its tests run against a stand-in, but the wrong size cannot be produced on demand. Renaming or removing a file while macOS has it cleared was not tried either; that happens only when a restore is cancelled during its last check.
+Not verified live: `EmptiedFileRestorer` itself. Its steps match the ones done by hand, and its tests run against a stand-in, but the wrong size cannot be produced on demand. Renaming or removing a file while macOS has it cleared was not tried either; that happens only when a restore is canceled during its last check.
 
 An ordinary repair does not clear and download its copy, so it can still leave a file with the wrong size on record. If macOS later empties that file, it is found and offered for restore.
 
-Review found and fixed, before the first release:
+A first review found, before the first release:
 
 - Cleanup told its own copy by size and date. An edit that kept both would have been deleted, and after a crash an edited or shortened copy could have taken the file's place while the checked contents were thrown away. A copy is now deleted or placed only after its contents were compared again.
 - The last look at Synology's record came before the question whether an app is writing to the file. A version saved on the NAS in between would have been replaced. It now comes last.
@@ -134,9 +134,18 @@ Review found and fixed, before the first release:
 - After Use Repair Copy, auto-fix could repair the same file again if the copy's date had changed since it was made.
 - Found while fixing these: a recovery that was interrupted itself could have deleted the file it had just put back; what an app saved to the old file right after the swap was deleted; a missing parent folder, or contents that were changed before the record of a finished recovery could be removed, blocked every further restore; and nothing said that an interrupted restore could not be finished.
 
+A second review found that the fixes for the first and the fifth of these were incomplete, and three more problems:
+
+- Between the comparison and the deletion of a copy, an app could still put its own file at that path, or have the copy open and save to it. The deletion now looks once more, under file coordination, whether it is exactly the file that was checked, and a copy that is open for writing stays.
+- The old, empty file was deleted while an app could still have it open. Anything saved to it later was lost. It is now kept until no app has it open for writing.
+- When cleaning up was interrupted right after it moved such saved work beside the file, nothing told the user about it. The place is now on record first, and results are told before the record is removed.
+- Finishing an interrupted restore did not take the per-path lease, so it could run beside an upload repair of the same file.
+- A crash right after Use Repair Copy moved the copy left auto-fix without its identity. That is now saved before the move.
+- Found while fixing these: a second running copy of the app could overwrite the restore record or clean up after a restore the first was still working on, and the menu said "No stuck uploads found" while files waited for a restore that could not be finished.
+
 Found afterwards, in macOS's resource reports about the installed version: comparing or exporting a file kept all of its contents in memory, so a repair or restore needed as much memory as the file is large. Each block is now released before the next one is read.
 
-The tests were checked by removing one safety check at a time. Four of 91 removals stay unnoticed. Two are caught by a second check, and two need a failing disk or an edit in the middle of a read.
+The tests were checked by removing one safety check at a time. One of 132 removals stays unnoticed. It needs an edit in the middle of a read.
 
 ## Left as is, by policy
 

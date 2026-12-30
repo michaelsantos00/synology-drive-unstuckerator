@@ -68,6 +68,23 @@ public enum FileIntegrity {
         }
     }
 
+    /// Deletes a file under file coordination, but only while it's exactly the one that was checked. False when it isn't anymore.
+    static func remove(_ url: URL, ifStill checked: RetryFileIdentity) throws -> Bool {
+        var coordinationError: NSError?
+        var result: Result<Bool, Error>?
+        // The accessor gets another location when the file was moved while this waited. Nothing may be deleted there.
+        NSFileCoordinator().coordinate(writingItemAt: url, options: .forDeleting, error: &coordinationError) { _ in
+            result = Result {
+                guard (try? identity(url)) == checked else { return false }
+                guard unlink(url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                return true
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let result else { throw RetryFinalizerError.unreadable(url.path) }
+        return try result.get()
+    }
+
     /// All checks and moves stay inside the two coordinated accessors, without suspension.
     public static func coordinated<T>(original: URL, retry: URL, _ body: (URL, URL) throws -> T) throws -> T {
         let coordinator = NSFileCoordinator()

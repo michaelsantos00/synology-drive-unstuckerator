@@ -29,6 +29,8 @@ final class SynologyStandIn: @unchecked Sendable {
     private var provided: [UInt64: Provided] = [:]
     private var folders: [String: Int64] = ["": 0]
     private var nextID: Int64 = 100
+    private var openForWriting: Set<UInt64> = []
+    private var isRemoved = false
 
     // What a test can change.
     var clock = Date(timeIntervalSince1970: 1_798_000_000)
@@ -46,11 +48,12 @@ final class SynologyStandIn: @unchecked Sendable {
     private var isTimeStopped = false
     /// False while Synology Drive hears nothing about changes to the folder.
     var isPassingChangesOn = true
-    var openForWriting: Set<String> = []
     /// Runs before each status check, so a test can change something mid-restore.
     var beforeCheck: (@Sendable (SynologyStandIn, String) throws -> Void)?
-    /// Runs when a restore asks whether an app is writing to the file, the last question before the swap.
+    /// Runs when the restore asks whether an app is writing to the file, the last question before the swap.
     var beforeSwap: (@Sendable (SynologyStandIn) throws -> Void)?
+    /// Runs when anything else is about to be deleted and it asks the same about that: a copy, or the old file.
+    var beforeDeletion: (@Sendable (SynologyStandIn, URL) throws -> Void)?
     private(set) var cleared: [String] = []
     private(set) var paused: Duration = .zero
 
@@ -83,7 +86,11 @@ final class SynologyStandIn: @unchecked Sendable {
 
     deinit { sqlite3_close(database) }
 
-    func remove() { try? FileManager.default.removeItem(at: root) }
+    /// After a failed test a restore can still be running. Without its files it gets errors, but they mustn't end the other tests too.
+    func remove() {
+        lock.withLock { isRemoved = true }
+        try? FileManager.default.removeItem(at: root)
+    }
 
     /// New files don't finish uploading until `releaseUploads`. One that was already waiting never does.
     func holdUploads() { lock.withLock { (checksUntilUploaded, isTimeStopped) = (.max, true) } }
@@ -167,14 +174,23 @@ final class SynologyStandIn: @unchecked Sendable {
 
     static func hash(_ data: Data) -> String { SHA256.hash(data: data).prefix(16).map { String(format: "%02x", $0) }.joined() }
 
+    /// An app opens a file to write to it. Moving the file doesn't change that.
+    func openInAnApp(_ url: URL) { lock.withLock { _ = openForWriting.insert(inode(url)) } }
+    func closeInAllApps() { lock.withLock { openForWriting = [] } }
+    func isOpenInAnApp(_ url: URL) -> Bool { lock.withLock { openForWriting.contains(inode(url)) } }
+
     // MARK: - macOS
 
     var system: EmptiedFileSystem {
         EmptiedFileSystem(
             evaluate: { [self] path in try evaluate(path) },
             isOpenForWriting: { [self] path in
-                try beforeSwap?(self)
-                return lock.withLock { openForWriting.contains(path) }
+                // The real check waits its turn when others are running, and canceling ends that.
+                try Task.checkCancellation()
+                let url = URL(fileURLWithPath: path)
+                if path.hasPrefix(folder.path + "/"), !path.contains(".__requeued-") { try beforeSwap?(self) } else { try beforeDeletion?(self, url) }
+                guard FileManager.default.fileExists(atPath: path) else { throw MonitoringError.blocked(reason: "The open-file check reported an error.") }
+                return isOpenInAnApp(url)
             },
             isOnlineOnly: { [self] url in lock.withLock { provided[inode(url)]?.isOnlineOnly ?? false } },
             clear: { [self] url in
@@ -288,6 +304,6 @@ final class SynologyStandIn: @unchecked Sendable {
     private func run(_ sql: String) {
         var message: UnsafeMutablePointer<CChar>?
         let status = sqlite3_exec(database, sql, nil, nil, &message)
-        precondition(status == SQLITE_OK, message.map { String(cString: $0) } ?? "SQLite error")
+        precondition(status == SQLITE_OK || isRemoved, message.map { String(cString: $0) } ?? "SQLite error")
     }
 }

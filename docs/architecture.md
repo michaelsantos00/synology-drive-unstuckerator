@@ -83,7 +83,12 @@ No app is writing to the file; the sibling, the file, and Synology's record are 
         │
         ▼
 Set the empty file aside → sibling takes its name → Synology records the name
+        │
+        ▼
+No app can save to the old file anymore → delete it → result in Activity → forget the record
 ```
+
+The last step also finishes or undoes a restore after a crash. It can run any number of times.
 
 ## Modules
 
@@ -94,7 +99,7 @@ Set the empty file aside → sibling takes its name → Synology records the nam
 - `Requeue/` plans an attempt, clones or copies, hashes, polls, finalizes, and stores the undo archive.
 - `GitRecovery/` tails and parses Synology's classic sync daemon log, validates the paths and checksums of Git's read-only files, journals temporary permission changes, and restores the exact original mode. It has its own settings, journal folder, and UI scope; it never uses `FindingSnapshot`, `RequeueJournal`, or retry siblings. `GitFolderCoverage` tells whether Synology's classic engine syncs a chosen folder at all.
 - `Synology/` reads what Synology Drive has on record on this Mac, always from private clones of its SQLite files: the list of synced folders and, for on-demand folders, each file's size, date, and content hash.
-- `EmptiedFiles/` finds files that are empty here but not on the NAS, and restores them. `EmptiedFileService` is the actor that searches and queues, `EmptiedFileRestorer` does one restore, `EmptiedFileStore` saves choices and the one restore in progress, and `EmptiedFileSystem` is everything it asks of macOS. Its records are separate from the upload repairs' so that an earlier build can still read those.
+- `EmptiedFiles/` finds files that are empty here but not on the NAS, and restores them. `EmptiedFileService` is the actor that searches and queues, `EmptiedFileRestorer` does one restore and cleans up after it, `EmptiedFileStore` saves choices and the one restore in progress for every running copy of the app, and `EmptiedFileSystem` is everything it asks of macOS. Its records are separate from the upload repairs' so that an earlier build can still read those.
 
 `AutomaticRepairCoordinator` owns version dispatch and transient preflight cooldown policy. Durable operation records enforce committed ownership across launches. The session runs bounded follow-up for final filename acknowledgment even while new monitoring/repair dispatch is paused.
 

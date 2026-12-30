@@ -36,6 +36,9 @@ import DriveMonitorCore
         #expect(model.status == .requeueing && model.badgeCount == 1 && model.statusTitle == "Restoring a file")
         model.applyEmptiedFiles(.init(files: [a, b], activeID: a.id, queued: [b.id]))
         #expect(model.badgeCount == 0 && model.statusTitle == "Restoring 2 files")
+        // Nothing runs while the last restore can't be finished, so the one that waits for it isn't on its way.
+        model.applyEmptiedFiles(.init(files: [b], queued: [b.id], unfinished: "An app has the old file open."))
+        #expect(model.status == .needsAttention && model.badgeCount == 1 && model.statusTitle == "1 file needs attention")
         model.applyEmptiedFiles(.init(files: [b], ignored: [a]))
         #expect(model.badgeCount == 1 && model.statusTitle == "1 file needs attention")
         model.applyEmptiedFiles(.init(ignored: [a, b]))
@@ -87,11 +90,13 @@ import DriveMonitorCore
         model.applyEmptiedFiles(.init())
         #expect(notices == ["Restore finished: Restored 2 files."])
         notices = []
-        // The next one counts from zero, and a failure is told at once.
+        // The next one counts from zero, and a failure or something to check is told at once.
         model.applyEmptiedFilesActivity(event(.requeueFailed, "B couldn’t be restored."))
         model.applyEmptiedFilesActivity(event(.recovery, "Restored A."))
+        model.applyEmptiedFilesActivity(event(.findingDetected, "A temporary copy is still beside A."))
         model.applyEmptiedFiles(.init(files: [b]))
-        #expect(notices == ["Restore stopped: B couldn’t be restored.", "Restore finished: Restored A."])
+        #expect(notices == ["Restore stopped: B couldn’t be restored.", "A file needs a look: A temporary copy is still beside A.",
+            "Restore finished: Restored A."])
         notices = []
         model.desktopNotificationsEnabled = false
         model.applyEmptiedFilesActivity(event(.recovery, "Restored B."))
@@ -99,6 +104,6 @@ import DriveMonitorCore
         model.desktopNotificationsEnabled = true
         model.applyEmptiedFiles(.init())
         #expect(notices.isEmpty)
-        #expect(model.recentActivity.prefix(2).map(\.summary) == ["Restored B.", "Restored A."])
+        #expect(model.recentActivity.prefix(3).map(\.summary) == ["Restored B.", "A temporary copy is still beside A.", "Restored A."])
     }
 }
