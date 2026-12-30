@@ -142,9 +142,12 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: staged) && UndoArchive.records(in: fixture.undo).count == 1)
     }
 
-    @Test func aRepairCopyCanTakeTheNameOfAMovedOriginal() async throws {
+    @Test(arguments: [false, true]) func aRepairCopyCanTakeTheNameOfAMovedOriginal(dateChanged: Bool) async throws {
         let fixture = try RepairFixture(); defer { fixture.remove() }
         let (record, moved) = try await movedAway(fixture)
+        if dateChanged {
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(120)], ofItemAtPath: try #require(record.publishedPath))
+        }
         let service = RepairRecovery(operations: fixture.store, access: RepairAccess(), undoRoot: fixture.undo)
         let result = try await service.resolve(#require(record.finding), choice: .useRepairCopy)
         #expect(result.disposition == .observing && !result.hasRepairEvidence && result.id != record.finding?.id)

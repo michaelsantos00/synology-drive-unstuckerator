@@ -163,6 +163,9 @@ public struct RepairRecovery: Sendable {
                     try FileIntegrity.moveExclusively(copy, original)
                     guard try FileIntegrity.sha256(original) == record.sourceSHA256 else { throw RetryFinalizerError.unreadable(original.path) }
                 }
+                // Auto-fix tells by this that the file was already repaired once. Its date can have changed since it was copied.
+                record.retryIdentity = try FileIntegrity.identity(original)
+                try operations.save(record)
             }
             let paths = Set([record.publishedPath, record.stagedPath].compactMap { $0 })
             for path in paths where path != original.path {
