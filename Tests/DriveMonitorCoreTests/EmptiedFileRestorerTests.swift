@@ -254,12 +254,11 @@ import Testing
     /// An app can open the file, or someone can save another version, while the restore waits for an answer.
     @Test(arguments: [false, true]) func looksAgainAtEverythingAfterWaiting(savedOnNAS: Bool) async throws {
         let fixture = try Fixture(); defer { fixture.drive.remove() }
-        let file = try fixture.file(), hasWaited = Mutex(false)
+        let file = try fixture.file(), questions = Mutex(0)
         fixture.drive.beforeSwap = { drive in
-            guard hasWaited.withLock({ defer { $0 = true }; return $0 }) else {
-                if savedOnNAS { try drive.changeOnNAS("Client/Reel.mov", "someone else’s edit") } else { drive.openInAnApp(URL(fileURLWithPath: file.path)) }
-                throw MonitoringError.blocked(reason: "No answer")
-            }
+            guard questions.withLock({ $0 += 1; return $0 }) == 1 else { return }
+            if savedOnNAS { try drive.changeOnNAS("Client/Reel.mov", "someone else’s edit") } else { drive.openInAnApp(URL(fileURLWithPath: file.path)) }
+            throw MonitoringError.blocked(reason: "No answer")
         }
         await #expect(throws: EmptiedFileError.changed(savedOnNAS ? "This file changed since it was found, so it wasn’t replaced."
             : "An app has this file open for writing, so it wasn’t replaced. Close it there and try again.")) { try await fixture.restore(file) }
