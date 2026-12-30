@@ -828,20 +828,29 @@ import Testing
     }
 
     /// Otherwise the copy stays there unnoticed, and Synology Drive syncs it to every Mac.
-    @Test func saysWhereACopyWentWhoseFolderWasRenamed() async throws {
+    @Test(arguments: [false, true]) func saysWhereACopyWent(isClosedToThisApp: Bool) async throws {
         let fixture = try await Fixture(); defer { fixture.drive.remove() }
         let folder = try fixture.drive.addEmptiedFile("Client/Reel.mov", "footage").deletingLastPathComponent()
-        let id = try #require(await fixture.find().files.first?.id), copy = Mutex("")
+        let id = try #require(await fixture.find().files.first?.id), copy = Mutex(""), closed = fixture.drive.root.appendingPathComponent("Closed")
+        defer { chmod(closed.path, 0o700) }
         fixture.drive.beforeCheck = { drive, path in
             drive.beforeCheck = nil
-            copy.withLock { $0 = URL(fileURLWithPath: path).lastPathComponent }
-            try FileManager.default.moveItem(at: folder, to: drive.folder.appendingPathComponent("Renamed"))
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            copy.withLock { $0 = name }
+            if isClosedToThisApp {
+                try FileManager.default.createDirectory(at: closed, withIntermediateDirectories: true)
+                try FileManager.default.moveItem(atPath: path, toPath: closed.appendingPathComponent(name).path)
+                chmod(closed.path, 0)
+            } else {
+                try FileManager.default.moveItem(at: folder, to: drive.folder.appendingPathComponent("Renamed"))
+            }
         }
         await fixture.service.restore([id])
         try await fixture.settle()
         #expect(fixture.summaries.dropFirst() == ["“Reel.mov” couldn’t be restored.", "A temporary copy of “Reel.mov” was moved during its restore."])
-        let note = "The temporary copy is now “\(copy.withLock { $0 })” in the folder “Renamed”. Check it before you delete it."
-        #expect(fixture.details.last?.hasSuffix(note) == true)
+        let name = copy.withLock { $0 }
+        let place = isClosedToThisApp ? "The temporary copy “\(name)” was moved to a folder this app can’t open." : "The temporary copy is now “\(name)” in the folder “Renamed”."
+        #expect(fixture.details.last?.hasSuffix("\(place) Check it before you delete it.") == true)
         #expect(fixture.store.state.active == nil)
     }
 

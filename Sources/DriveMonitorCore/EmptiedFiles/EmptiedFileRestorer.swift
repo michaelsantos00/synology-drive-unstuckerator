@@ -169,23 +169,28 @@ struct EmptiedFileRestorer: Sendable {
             if removal == .removed { return [] }
             if removal == .kept { break }
         }
-        return leftovers(of: copy, record)
+        return try leftovers(of: copy, record)
     }
 
     /// What is left of a copy: the file itself, wherever it is now, and whatever has its name.
-    private func leftovers(of copy: EmptiedFileRestore.Copy, _ record: EmptiedFileRestore) -> [EmptiedFileNote] {
-        guard LocalFileState(copy.path)?.inode != copy.inode else { return [.copyLeftBehind(copy.name)] }
+    private func leftovers(of copy: EmptiedFileRestore.Copy, _ record: EmptiedFileRestore) throws -> [EmptiedFileNote] {
+        let namesake = LocalFileState(copy.path), isNameFree = LocalFileState.isGone(copy.path)
+        guard namesake?.inode != copy.inode else { return [.copyLeftBehind(copy.name)] }
         var notes: [EmptiedFileNote] = []
         // It moved along when someone renamed its folder, or they moved it. It may be theirs now.
-        if let path = LocalFileState.path(ofInode: copy.inode, onVolumeOf: record.syncedFolder) {
+        switch try LocalFileState.place(ofInode: copy.inode, onVolumeOf: record.syncedFolder) {
+        case .path(let path):
             let place = URL(fileURLWithPath: path), folder = place.deletingLastPathComponent()
             // In the work folder it's one that never got out of there.
             if LocalFileState(folder.path)?.inode != LocalFileState(record.workFolder)?.inode {
                 notes.append(.copyMoved(place.lastPathComponent, folder: folder.lastPathComponent))
             }
+        // When the folder it was in is the one that can't be opened, it's most likely still there.
+        case .hidden: if namesake != nil || isNameFree { notes.append(.copyMoved(copy.name, folder: nil)) }
+        case .gone: break
         }
         // Many apps save by putting a new file in the old one's place.
-        if !LocalFileState.isGone(copy.path) { notes.append(.copyLeftBehind(copy.name)) }
+        if !isNameFree { notes.append(.copyLeftBehind(copy.name)) }
         return notes
     }
 

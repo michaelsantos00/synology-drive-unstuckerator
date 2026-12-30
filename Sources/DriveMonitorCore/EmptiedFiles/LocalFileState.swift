@@ -25,16 +25,24 @@ struct LocalFileState: Equatable, Sendable {
         return lstat(path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
     }
 
-    /// Where the file with this inode is now, if it's still on the volume of `folder` and not in the Trash.
-    static func path(ofInode inode: UInt64, onVolumeOf folder: String) -> String? {
+    enum Place: Equatable, Sendable {
+        case path(String)
+        /// It exists, but in a folder this app has no permission for. macOS doesn't say which.
+        case hidden
+        /// Deleted, in the Trash, or on another volume.
+        case gone
+    }
+
+    /// Where the file with this inode is now, looking on the volume of `folder`. Throws when that folder is missing.
+    static func place(ofInode inode: UInt64, onVolumeOf folder: String) throws -> Place {
         var volume = statfs()
-        guard statfs(folder, &volume) == 0 else { return nil }
-        let path = withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(MAXPATHLEN)) { buffer in
-            fsgetpath(buffer.baseAddress!, buffer.count, &volume.f_fsid, inode) > 0 ? String(cString: buffer.baseAddress!) : nil
+        guard statfs(folder, &volume) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(MAXPATHLEN)) { buffer in
+            guard fsgetpath(buffer.baseAddress!, buffer.count, &volume.f_fsid, inode) > 0 else { return errno == ENOENT ? .gone : .hidden }
+            let path = String(cString: buffer.baseAddress!)
+            // On other volumes than the home folder's, the Trash is called .Trashes.
+            return path.contains("/.Trash") ? .gone : .path(path)
         }
-        // On other volumes than the home folder's, the Trash is called .Trashes.
-        guard let path, !path.contains("/.Trash") else { return nil }
-        return path
     }
 }
 

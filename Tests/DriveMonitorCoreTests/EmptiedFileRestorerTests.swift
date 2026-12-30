@@ -641,20 +641,23 @@ import Testing
         try fixture.expectUntouched(file)
     }
 
-    enum Move: CaseIterable { case withItsFolder, alone, withAnotherFileInItsPlace, toTheTrash }
+    enum Move: CaseIterable { case withItsFolder, alone, intoAClosedFolder, toTheTrash }
 
     /// Wherever it is now, it may be the user's. So it stays, and they learn about it unless they threw it away. A file that has its old
     /// name now is a second one they have to know about.
-    @Test(arguments: Move.allCases) func saysWhereACopyIsThatWasMovedDuringTheUpload(_ move: Move) async throws {
+    @Test(arguments: Move.allCases, [false, true])
+    func saysWhereACopyIsThatWasMovedDuringTheUpload(_ move: Move, nameIsTaken: Bool) async throws {
         let fixture = try Fixture(); defer { fixture.drive.remove() }
         let file = try fixture.file(), folder = fixture.url.deletingLastPathComponent(), copy = Mutex<(oldPlace: URL, moved: URL)?>(nil)
+        let closed = fixture.drive.root.appendingPathComponent("Closed")
+        defer { chmod(closed.path, 0o700) }
         fixture.drive.beforeCheck = { drive, path in
             drive.beforeCheck = nil
-            let original = URL(fileURLWithPath: path), target: URL
-            switch move {
-            case .withItsFolder: target = drive.folder.appendingPathComponent("Moved/\(original.lastPathComponent)")
-            case .alone, .withAnotherFileInItsPlace: target = drive.folder.appendingPathComponent("Moved/Mine.mov")
-            case .toTheTrash: target = drive.root.appendingPathComponent(".Trash/\(original.lastPathComponent)")
+            let original = URL(fileURLWithPath: path), target = switch move {
+            case .withItsFolder: drive.folder.appendingPathComponent("Moved/\(original.lastPathComponent)")
+            case .alone: drive.folder.appendingPathComponent("Moved/Mine.mov")
+            case .intoAClosedFolder: closed.appendingPathComponent("Mine.mov")
+            case .toTheTrash: drive.root.appendingPathComponent(".Trash/\(original.lastPathComponent)")
             }
             if move == .withItsFolder {
                 try FileManager.default.moveItem(at: folder, to: target.deletingLastPathComponent())
@@ -662,21 +665,26 @@ import Testing
                 try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try FileManager.default.moveItem(at: original, to: target)
             }
-            if move == .withAnotherFileInItsPlace { try Data("someone else’s".utf8).write(to: original) }
+            if move == .intoAClosedFolder { chmod(closed.path, 0) }
+            if nameIsTaken {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try Data("someone else’s".utf8).write(to: original)
+            }
             copy.withLock { $0 = (original, target) }
         }
         await #expect(throws: EmptiedFileError.changed("The new copy was changed, moved, or removed while it was uploading, so the file wasn’t replaced.")) {
             try await fixture.restore(file)
         }
         let (oldPlace, moved) = try #require(copy.withLock { $0 })
+        chmod(closed.path, 0o700)
         #expect(try String(contentsOf: moved, encoding: .utf8) == fixture.contents)
-        #expect((try? String(contentsOf: oldPlace, encoding: .utf8)) == (move == .withAnotherFileInItsPlace ? "someone else’s" : nil))
+        #expect((try? String(contentsOf: oldPlace, encoding: .utf8)) == (nameIsTaken ? "someone else’s" : nil))
         let notes: [EmptiedFileNote] = switch move {
         case .withItsFolder, .alone: [.copyMoved(moved.lastPathComponent, folder: "Moved")]
-        case .withAnotherFileInItsPlace: [.copyMoved(moved.lastPathComponent, folder: "Moved"), .copyLeftBehind(oldPlace.lastPathComponent)]
+        case .intoAClosedFolder: [.copyMoved(oldPlace.lastPathComponent, folder: nil)]
         case .toTheTrash: []
         }
-        #expect(fixture.notes == notes)
+        #expect(fixture.notes == notes + (nameIsTaken ? [.copyLeftBehind(oldPlace.lastPathComponent)] : []))
         #expect(LocalFileState((move == .withItsFolder ? moved.deletingLastPathComponent() : folder).appendingPathComponent("Reel.mov").path)?.inode == file.inode)
         #expect(fixture.store.state.active == nil && fixture.workFolders.isEmpty)
     }
@@ -789,6 +797,20 @@ import Testing
         #expect(fixture.workFolders.isEmpty)
     }
 
+    /// Nobody can tell then whether the copy is still there. It most likely is.
+    @Test func reportsACopyInAFolderItCannotOpen() async throws {
+        let fixture = try Fixture(); defer { fixture.drive.remove() }
+        let file = try fixture.file(), copy = try #require(try interrupted(fixture, phase: .published).copy)
+        let folder = copy.url.deletingLastPathComponent()
+        chmod(folder.path, 0)
+        defer { chmod(folder.path, 0o700) }
+        #expect(try await fixture.settle() == .undone([.copyLeftBehind(copy.name)]))
+        chmod(folder.path, 0o700)
+        #expect(try fixture.copies == [fixture.contents])
+        #expect(try fixture.drive.emptied(fixture.path) == file)
+        #expect(fixture.workFolders.isEmpty)
+    }
+
     /// It can have been renamed on another Mac. Then deleting the placeholder would delete that file.
     @Test func keepsAnOnlineOnlyCopyThatSynologyListsElsewhere() async throws {
         let fixture = try Fixture(); defer { fixture.drive.remove() }
@@ -801,17 +823,27 @@ import Testing
         #expect(fixture.workFolders.isEmpty)
     }
 
+    enum LastCopy: CaseIterable { case inPlace, moved, movedAndNameTaken }
+
     /// The user may have removed the original, or it was lost. The copy could be all that's left of it.
-    @Test(arguments: [false, true]) func keepsTheCopyWhenTheOriginalIsInNeitherPlace(copyWasMoved: Bool) async throws {
+    @Test(arguments: LastCopy.allCases) func keepsTheCopyWhenTheOriginalIsInNeitherPlace(_ last: LastCopy) async throws {
         let fixture = try Fixture(); defer { fixture.drive.remove() }
         let record = try interrupted(fixture, phase: .placing, originalSetAside: true), copy = try #require(record.copy)
         try FileManager.default.removeItem(at: record.setAsideURL)
-        let place = copyWasMoved ? copy.url.deletingLastPathComponent().appendingPathComponent("Mine.mov") : copy.url
-        if copyWasMoved { try FileManager.default.moveItem(at: copy.url, to: place) }
-        let note = copyWasMoved ? EmptiedFileNote.copyMoved("Mine.mov", folder: place.deletingLastPathComponent().lastPathComponent) : .copyLeftBehind(copy.name)
-        #expect(try await fixture.settle() == .undone([note]))
+        let place = last == .inPlace ? copy.url : fixture.drive.folder.appendingPathComponent("Moved/Mine.mov")
+        if last != .inPlace {
+            try FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.moveItem(at: copy.url, to: place)
+        }
+        if last == .movedAndNameTaken { try Data("someone else’s".utf8).write(to: copy.url) }
+        let notes: [EmptiedFileNote] = switch last {
+        case .inPlace: [.copyLeftBehind(copy.name)]
+        case .moved: [.copyMoved("Mine.mov", folder: "Moved")]
+        case .movedAndNameTaken: [.copyMoved("Mine.mov", folder: "Moved"), .copyLeftBehind(copy.name)]
+        }
+        #expect(try await fixture.settle() == .undone(notes))
         #expect(try String(contentsOf: place, encoding: .utf8) == fixture.contents)
-        #expect(try fixture.siblings == [place.lastPathComponent])
+        #expect(try fixture.siblings == (last == .moved ? [] : [copy.name]))
         #expect(fixture.workFolders.isEmpty)
     }
 
@@ -1127,6 +1159,27 @@ import Testing
         try FileManager.default.moveItem(at: away, to: fixture.drive.folder)
         #expect(try await fixture.settle() == .finished([]))
         #expect(try fixture.read() == fixture.contents)
+    }
+
+    /// Nobody can tell then where the copy is, so the restore can't be forgotten yet.
+    @Test func waitsForAFolderThatGoesMissingDuringTheCleanup() async throws {
+        let fixture = try Fixture(); defer { fixture.drive.remove() }
+        let file = try fixture.file(), record = try interrupted(fixture, phase: .published)
+        let folder = fixture.drive.folder, away = fixture.drive.root.appendingPathComponent("Away")
+        var system = fixture.drive.system
+        let isOpenForWriting = system.isOpenForWriting
+        system.isOpenForWriting = { path in
+            let answer = try await isOpenForWriting(path)
+            try FileManager.default.moveItem(at: folder, to: away)
+            return answer
+        }
+        let restorer = EmptiedFileRestorer(catalog: fixture.drive.catalog, store: fixture.store, system: system)
+        await #expect(throws: POSIXError(.ENOENT)) { try await fixture.settle(with: restorer) }
+        #expect(fixture.store.state.active == record)
+        #expect(try await fixture.settle() == .folderMissing)
+        try FileManager.default.moveItem(at: away, to: folder)
+        #expect(try await fixture.settle() == .undone([]))
+        try fixture.expectUntouched(file)
     }
 
     // MARK: - The saved record

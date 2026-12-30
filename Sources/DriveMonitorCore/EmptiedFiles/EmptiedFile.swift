@@ -118,7 +118,8 @@ public enum EmptiedFileError: Error, LocalizedError, Equatable {
 /// Something a restore leaves beside the file, because removing it could lose someone's work.
 enum EmptiedFileNote: Hashable, Sendable {
     case copyLeftBehind(String)
-    case copyMoved(String, folder: String)
+    /// Without a folder when it's one this app can't open.
+    case copyMoved(String, folder: String?)
     case nameTaken(String)
     case savedMeanwhile(String)
 
@@ -134,7 +135,8 @@ enum EmptiedFileNote: Hashable, Sendable {
     var text: String {
         switch self {
         case .copyLeftBehind(let name): "The temporary copy “\(name)” was changed or replaced, is in use, or couldn’t be removed. Check it before you delete it."
-        case .copyMoved(let name, let folder): "The temporary copy is now “\(name)” in the folder “\(folder)”. Check it before you delete it."
+        case .copyMoved(let name, let folder?): "The temporary copy is now “\(name)” in the folder “\(folder)”. Check it before you delete it."
+        case .copyMoved(let name, nil): "The temporary copy “\(name)” was moved to a folder this app can’t open. Check it before you delete it."
         case .nameTaken(let name): "Another file or a newer version has its name now. The restored contents are beside it, in “\(name)”."
         case .savedMeanwhile(let name): "The restored file has the old contents. What the app saved is beside it, in “\(name)”."
         }

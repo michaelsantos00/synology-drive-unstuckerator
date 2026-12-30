@@ -59,24 +59,35 @@ import Testing
     @Test func findsAFileThatWasMovedButNotOneThatWasThrownAway() throws {
         let drive = try SynologyStandIn(); defer { drive.remove() }
         let file = try drive.addFile("Client/Reel.mov", "footage"), inode = try #require(LocalFileState(file.path)).inode
-        let place = { LocalFileState.path(ofInode: inode, onVolumeOf: drive.folder.path).map { $0.split(separator: "/").suffix(2).joined(separator: "/") } }
-        #expect(place() == "Client/Reel.mov")
+        // macOS answers with /private/var for /var, so only the end is compared.
+        let place = {
+            switch try LocalFileState.place(ofInode: inode, onVolumeOf: drive.folder.path) {
+            case .path(let path): path.split(separator: "/").suffix(2).joined(separator: "/")
+            case .hidden: "hidden"
+            case .gone: "gone"
+            }
+        }
+        #expect(try place() == "Client/Reel.mov")
         let renamed = drive.folder.appendingPathComponent("Renamed"), trash = drive.root.appendingPathComponent(".Trash")
         try FileManager.default.moveItem(at: file.deletingLastPathComponent(), to: renamed)
-        #expect(place() == "Renamed/Reel.mov")
+        #expect(try place() == "Renamed/Reel.mov")
+        chmod(renamed.path, 0)
+        defer { chmod(renamed.path, 0o700) }
+        #expect(try place() == "hidden")
+        chmod(renamed.path, 0o700)
         try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
         let thrownAway = trash.appendingPathComponent("Reel.mov")
         try FileManager.default.moveItem(at: renamed.appendingPathComponent("Reel.mov"), to: thrownAway)
-        #expect(place() == nil)
+        #expect(try place() == "gone")
         // A deleted file still exists for as long as an app has it open.
         let putBack = renamed.appendingPathComponent("Reel.mov")
         try FileManager.default.moveItem(at: thrownAway, to: putBack)
-        #expect(place() == "Renamed/Reel.mov")
+        #expect(try place() == "Renamed/Reel.mov")
         let app = try FileHandle(forWritingTo: putBack)
         defer { try? app.close() }
         try FileManager.default.removeItem(at: putBack)
-        #expect(place() == nil)
-        #expect(LocalFileState.path(ofInode: inode, onVolumeOf: drive.root.appendingPathComponent("Missing").path) == nil)
+        #expect(try place() == "gone")
+        #expect(throws: POSIXError(.ENOENT)) { try LocalFileState.place(ofInode: inode, onVolumeOf: drive.root.appendingPathComponent("Missing").path) }
     }
 
     @Test func searchPutsBackTheThreadsDownloadSetting() throws {
