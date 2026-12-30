@@ -21,6 +21,9 @@ struct EmptiedFilesList: View {
                 Divider()
             }
             List {
+                if let unfinished = snapshot.unfinished {
+                    NoticeView(symbol: "exclamationmark.triangle.fill", tint: .orange, text: model.diagnosticText(unfinished))
+                }
                 if let problem = snapshot.problem, !files.isEmpty || !ignored.isEmpty {
                     NoticeView(symbol: "exclamationmark.triangle.fill", tint: .orange, text: model.diagnosticText(problem))
                 }

@@ -24,6 +24,7 @@ public struct SynologyCatalog: Sendable {
         }
 
         func contains(_ path: String) -> Bool { path == folder || path.hasPrefix(folder + "/") }
+        func relativePath(of path: String) -> String { String(path.dropFirst(folder.count + 1)) }
     }
 
     public struct Item: Equatable, Sendable {

@@ -79,6 +79,9 @@ Restore: contents from an identical file, the mounted share, or a chosen copy
 Clear the sibling, download it again, compare SHA-256 (up to three siblings)
         │
         ▼
+No app is writing to the file; the sibling, the file, and Synology's record are unchanged
+        │
+        ▼
 Set the empty file aside → sibling takes its name → Synology records the name
 ```
 

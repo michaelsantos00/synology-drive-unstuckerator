@@ -117,15 +117,15 @@ For some files in on-demand folders, macOS has a size of 0 bytes on record altho
 2. A notification and the menu say how many files there are. **Activity → Empty on This Mac** lists them, with **Restore** for each file, **Restore All**, and **Ignore** in a file's menu. No restore starts by itself, with auto-fix on either.
 3. **Restore** takes the contents from an identical file in the same synced folder, or from the shared folder on the NAS if it is connected in Finder. Otherwise choose **Restore from a Copy…** and pick a file, for example from a backup.
 4. The contents go into the file's folder as a new copy with a temporary `.__requeued-` name, and Synology Drive uploads it. Its content hash must be the one Synology Drive has on record for the original, or nothing is replaced.
-5. macOS sometimes gets the new copy's size wrong as well, and nothing shows it. So the app has macOS clear the copy and download it again, and compares the SHA-256. If the contents are gone, it starts over with another copy, up to three times. Only when macOS refuses to clear the copy, as it does for files that are kept downloaded, is this check skipped.
-6. Only then does the copy take the empty file's place, with its dates, permissions, and Finder tags. **Cancel** or quitting before that removes the copy and leaves everything as it was. After a crash, the next launch finishes or undoes the restore.
+5. macOS sometimes gets the new copy's size wrong as well, and nothing shows it. So the app has macOS clear the copy and download it again, and compares the SHA-256. If the contents are gone, it starts over with another copy, up to three times. When macOS refuses to clear the copy, as it does for files that are kept downloaded, only its contents are compared.
+6. Only then does the copy take the empty file's place, with its dates, permissions, and Finder tags. If the file here or on the NAS changed in the meantime, nothing is replaced. **Cancel** or quitting before that removes the copy and leaves everything as it was. After a crash, the next launch finishes or undoes the restore. A copy that someone edited is never deleted: it stays beside the file, and Activity says so.
 
 Limits:
 
 - A file with the wrong size on record looks like any other until macOS empties it. The app cannot find it earlier.
 - Synology Drive sees the restored file as a new one, so older versions of it may no longer be listed with it.
 - A restore needs free space for two copies of the file plus the 20 GiB reserve.
-- Folders that macOS shows only as placeholders are skipped, because looking inside would download them.
+- Folders that macOS shows only as placeholders are skipped, because looking inside would download them. Folders the app is not allowed to read cannot be checked either, and the list says so.
 
 ## Where data lives
 

@@ -18,12 +18,19 @@ struct LocalFileState: Equatable, Sendable {
         isRegular = (info.st_mode & S_IFMT) == S_IFREG
         isOnlineOnly = info.st_flags & UInt32(SF_DATALESS) != 0
     }
+
+    /// Whether nothing is at `path`. False when that can't be told, for example without permission for its folder.
+    static func isGone(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
+    }
 }
 
 enum EmptyFileSearch {
-    /// Every regular file of 0 bytes in `folder`. It downloads nothing: folders macOS shows only as placeholders are skipped,
-    /// and this thread asks macOS to fail rather than download anything it would otherwise need.
-    static func files(in folder: String) throws -> [String] {
+    /// Every regular file of 0 bytes in `folder`, and the folders inside it that couldn't be read. It downloads nothing: folders
+    /// macOS shows only as placeholders are skipped, and this thread asks macOS to fail rather than download anything it would
+    /// otherwise need.
+    static func files(in folder: String) throws -> (empty: [String], unread: Set<String>) {
         let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
         guard setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -35,20 +42,28 @@ enum EmptyFileSearch {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         defer { fts_close(tree) }
-        var found: [String] = []
+        var empty: [String] = [], unread: Set<String> = []
         while let entry = fts_read(tree) {
-            switch Int32(entry.pointee.fts_info) {
-            case FTS_DNR where entry.pointee.fts_level == 0, FTS_ERR where entry.pointee.fts_level == 0, FTS_NS where entry.pointee.fts_level == 0:
-                throw POSIXError(POSIXErrorCode(rawValue: entry.pointee.fts_errno) ?? .EIO)
+            let kind = Int32(entry.pointee.fts_info)
+            switch kind {
+            case FTS_DNR, FTS_ERR, FTS_NS:
+                let path = String(cString: entry.pointee.fts_path), code = entry.pointee.fts_errno
+                guard entry.pointee.fts_level > 0 else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+                // It was removed during the search, or became a placeholder.
+                if code == ENOENT || code == EDEADLK { break }
+                // When a file's size can't be read, nothing can be said about its folder.
+                unread.insert(kind == FTS_NS ? (path as NSString).deletingLastPathComponent : path)
             case FTS_D where entry.pointee.fts_statp.pointee.st_flags & UInt32(SF_DATALESS) != 0:
                 fts_set(tree, entry, FTS_SKIP)
             case FTS_F where entry.pointee.fts_statp.pointee.st_size == 0:
                 let path = String(cString: entry.pointee.fts_path)
-                if !path.contains(".__requeued-") { found.append(path) }
+                if !path.contains(".__requeued-") { empty.append(path) }
             default: break
             }
         }
-        return found
+        // At the end this is 0. Otherwise the search stopped halfway.
+        guard errno == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return (empty, unread)
     }
 }
 

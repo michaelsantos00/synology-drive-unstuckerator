@@ -36,7 +36,7 @@ public struct EmptiedFile: Equatable, Codable, Sendable, Identifiable {
     /// has a new modification date here that Synology's record does not have yet. An emptied file still has the old one.
     static func match(path: String, task: SynologyCatalog.SyncTask, items: SynologyCatalog.Items) throws -> EmptiedFile? {
         guard task.contains(path), let state = LocalFileState(path), state.isRegular, state.size == 0,
-              let item = try items.item(at: String(path.dropFirst(task.folder.count + 1))),
+              let item = try items.item(at: task.relativePath(of: path)),
               item.isFile, item.size > 0, !item.hash.isEmpty,
               abs(state.modified.timeIntervalSince(item.modified)) <= 2 else { return nil }
         return EmptiedFile(taskID: task.id, itemID: item.id, path: path, inode: state.inode, size: item.size,
@@ -67,10 +67,12 @@ public struct EmptiedFilesSnapshot: Equatable, Sendable {
     public var failures: [String: String]
     /// Set when Synology Drive's records can't be read, so an empty list doesn't mean every file is fine.
     public var problem: String?
+    /// Why an interrupted restore isn't finished yet. Its file may be missing from its folder until then.
+    public var unfinished: String?
     public var lastChecked: Date?
 
     public init(files: [EmptiedFile] = [], ignored: [EmptiedFile] = [], activeID: String? = nil, step: EmptiedFileStep? = nil,
-                queued: [String] = [], failures: [String: String] = [:], problem: String? = nil, lastChecked: Date? = nil) {
+                queued: [String] = [], failures: [String: String] = [:], problem: String? = nil, unfinished: String? = nil, lastChecked: Date? = nil) {
         self.files = files
         self.ignored = ignored
         self.activeID = activeID
@@ -78,6 +80,7 @@ public struct EmptiedFilesSnapshot: Equatable, Sendable {
         self.queued = queued
         self.failures = failures
         self.problem = problem
+        self.unfinished = unfinished
         self.lastChecked = lastChecked
     }
 
@@ -95,6 +98,7 @@ public enum EmptiedFileError: Error, LocalizedError, Equatable {
     case notKept
     case copyLeftBehind(String)
     case nameTaken(String)
+    case savedMeanwhile(String)
     case storage(String)
 
     public var errorDescription: String? {
@@ -109,8 +113,9 @@ public enum EmptiedFileError: Error, LocalizedError, Equatable {
         case .timedOut(let step): "\(step) Nothing was changed. Try again later."
         case .notUploaded: "Synology Drive couldn’t upload a new copy after three tries. Nothing was changed. Try again later."
         case .notKept: "macOS emptied three new copies of this file as well. Nothing was changed, and the file on the NAS is fine."
-        case .copyLeftBehind(let name): "The restore stopped, and its temporary copy “\(name)” couldn’t be removed. The original file was not changed."
+        case .copyLeftBehind(let name): "The temporary copy “\(name)” was changed or couldn’t be removed, so it’s still beside the file. Check it before you delete it."
         case .nameTaken(let name): "Another file took this file’s name during the restore. The restored contents are beside it, in “\(name)”."
+        case .savedMeanwhile(let name): "The file has its old contents back, but an app saved to it during the restore. What it saved is beside it, in “\(name)”."
         case .storage(let reason): reason
         }
     }

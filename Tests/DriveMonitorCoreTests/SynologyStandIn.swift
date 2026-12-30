@@ -40,6 +40,8 @@ final class SynologyStandIn: @unchecked Sendable {
     /// The next new files fail to upload with this error.
     var uploadFailures = 0
     var refusesToClear = false
+    /// False while Synology Drive doesn't send any file back.
+    var answersDownloads = true
     /// While uploads are held, time stands still too, so a restore can't give up before the test has acted.
     private var isTimeStopped = false
     /// False while Synology Drive hears nothing about changes to the folder.
@@ -187,7 +189,7 @@ final class SynologyStandIn: @unchecked Sendable {
             },
             download: { [self] url in
                 try lock.withLock {
-                    guard var file = provided[inode(url)], file.isOnlineOnly else { return }
+                    guard answersDownloads, var file = provided[inode(url)], file.isOnlineOnly else { return }
                     file.isOnlineOnly = false
                     provided[inode(url)] = file
                     try rewrite(url, file.recordedSize == Int64(file.contents.count) ? file.contents : Data())

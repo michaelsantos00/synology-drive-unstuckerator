@@ -38,7 +38,22 @@ import Testing
         try drive.addFile("Deep/Empty.__requeued-20261230-101500.mov", "")
         try FileManager.default.createDirectory(at: drive.folder.appendingPathComponent("Empty folder"), withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(at: drive.folder.appendingPathComponent("Link.mov"), withDestinationURL: empty)
-        #expect(try EmptyFileSearch.files(in: drive.folder.path) == [empty.path])
+        let search = try EmptyFileSearch.files(in: drive.folder.path)
+        #expect(search.empty == [empty.path] && search.unread.isEmpty)
+    }
+
+    @Test func searchNamesTheFoldersItCannotRead() throws {
+        let drive = try SynologyStandIn(); defer { drive.remove() }
+        for name in ["Open", "Work/Locked", "Work/Names only"] { try drive.addFile("\(name)/Empty.mov", "") }
+        let locked = drive.folder.appendingPathComponent("Work/Locked").path, namesOnly = drive.folder.appendingPathComponent("Work/Names only").path
+        chmod(locked, 0)
+        chmod(namesOnly, 0o400)
+        defer { for path in [locked, namesOnly] { chmod(path, 0o700) } }
+        let search = try EmptyFileSearch.files(in: drive.folder.path)
+        #expect(search.empty == [drive.folder.appendingPathComponent("Open/Empty.mov").path])
+        #expect(search.unread == [locked, namesOnly])
+        // It's this whole folder now, so the search has no result at all.
+        #expect(throws: POSIXError.self) { try EmptyFileSearch.files(in: locked) }
     }
 
     @Test func searchPutsBackTheThreadsDownloadSetting() throws {

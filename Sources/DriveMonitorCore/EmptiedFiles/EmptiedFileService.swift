@@ -20,10 +20,11 @@ public actor EmptiedFileService {
     private var files: [String: EmptiedFile] = [:]
     private var sightings: [String: (file: EmptiedFile, since: Date)] = [:]
     private var problem: String?
+    private var unfinished: String?
     private var lastChecked: Date?
     private var nextSearch = Date.distantPast
-    /// Watched folders the last search couldn't read.
-    private var unsearched: [String] = []
+    /// Watched folders, or folders inside them, that the last search couldn't read.
+    private var unsearched: Set<String> = []
     private var isChecking = false
 
     private var queue: [(file: EmptiedFile, source: URL?)] = []
@@ -81,7 +82,7 @@ public actor EmptiedFileService {
         let sorted = files.values.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
         return EmptiedFilesSnapshot(files: sorted.filter { !ignored.contains($0.version) }, ignored: sorted.filter { ignored.contains($0.version) },
                                     activeID: active?.file.id, step: step, queued: queue.map(\.file.id), failures: failures,
-                                    problem: problem, lastChecked: lastChecked)
+                                    problem: problem, unfinished: unfinished, lastChecked: lastChecked)
     }
 
     // MARK: - Finding
@@ -101,9 +102,7 @@ public actor EmptiedFileService {
         do {
             let isSearch = searching || system.now() >= nextSearch
             let (found, unread) = try await matches(in: watched, searching: isSearch)
-            problem = (unread + unsearched.filter(watched.contains)).first.map {
-                "“\(URL(fileURLWithPath: $0).lastPathComponent)” can’t be read right now, so it isn’t checked for empty files."
-            }
+            problem = Self.problem(unread.union(unsearched.filter { folder in watched.contains { folder == $0 || folder.hasPrefix($0 + "/") } }))
             await sort(found, unread: unread)
             if isSearch, unread.isEmpty { try forget(keeping: found) }
         } catch {
@@ -113,8 +112,8 @@ public actor EmptiedFileService {
     }
 
     /// A search reads every watched on-demand folder. Between searches only the files already found are looked at again.
-    /// Also returns the folders it couldn't look into: nothing is known about them now.
-    private func matches(in watched: [String], searching: Bool) async throws -> (found: [String: EmptiedFile], unread: [String]) {
+    /// Also returns the folders it couldn't look into, watched ones and ones inside them: nothing is known about their files now.
+    private func matches(in watched: [String], searching: Bool) async throws -> (found: [String: EmptiedFile], unread: Set<String>) {
         // A folder inside another watched one is covered by it.
         let folders = Set(watched).filter { folder in !watched.contains { folder.hasPrefix($0 + "/") } }.sorted()
         let known = files.values.map(\.path) + sightings.values.map(\.file.path)
@@ -122,13 +121,21 @@ public actor EmptiedFileService {
         let catalog = catalog, started = ContinuousClock.now
         let (found, unread) = try await offloaded {
             let tasks = try catalog.tasks().filter(\.isOnDemand)
-            var found: [EmptiedFile] = [], unread: [String] = []
+            var found: [EmptiedFile] = [], unread: Set<String> = []
             for folder in folders {
-                guard LocalFileState(folder) != nil else { unread.append(folder); continue }
+                guard LocalFileState(folder) != nil else { unread.insert(folder); continue }
                 guard let task = tasks.first(where: { $0.contains(folder) }) else { continue }
                 var paths = known.filter { $0.hasPrefix(folder + "/") }
+                unread.formUnion(paths.filter { LocalFileState($0) == nil && !LocalFileState.isGone($0) }.map { ($0 as NSString).deletingLastPathComponent })
                 if searching {
-                    do { paths = try EmptyFileSearch.files(in: folder) } catch { unread.append(folder); continue }
+                    do {
+                        let search = try EmptyFileSearch.files(in: folder)
+                        paths = search.empty
+                        unread.formUnion(search.unread)
+                    } catch {
+                        unread.insert(folder)
+                        continue
+                    }
                 }
                 guard !paths.isEmpty else { continue }
                 found += try catalog.withItems(of: task) { items in try paths.compactMap { try EmptiedFile.match(path: $0, task: task, items: items) } }
@@ -136,17 +143,30 @@ public actor EmptiedFileService {
             return (found, unread)
         }
         if searching {
-            // Hourly, sooner after a folder couldn't be read, and never more than about 1% of the time for a very large folder.
+            // Hourly, sooner when a whole watched folder couldn't be read, and never more than about 1% of the time for a very large
+            // one. A folder inside it can stay unreadable for good.
             let seconds = Double((ContinuousClock.now - started).components.seconds)
-            nextSearch = system.now().addingTimeInterval(max(unread.isEmpty ? 3600 : 300, seconds * 100))
+            nextSearch = system.now().addingTimeInterval(max(unread.isDisjoint(with: folders) ? 3600 : 300, seconds * 100))
             unsearched = unread
             if unread.isEmpty { lastChecked = system.now() }
         }
         return (Dictionary(found.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }), unread)
     }
 
+    private static func problem(_ unread: Set<String>) -> String? {
+        // A folder inside another one on the list says nothing new.
+        let folders = unread.filter { folder in !unread.contains { folder.hasPrefix($0 + "/") } }
+        guard let first = folders.min() else { return nil }
+        let name = "“\(URL(fileURLWithPath: first).lastPathComponent)”"
+        return switch folders.count {
+        case 1: "\(name) can’t be read right now, so it isn’t checked for empty files."
+        case 2: "\(name) and another folder can’t be read right now, so they aren’t checked for empty files."
+        default: "\(name) and \(folders.count - 1) other folders can’t be read right now, so they aren’t checked for empty files."
+        }
+    }
+
     /// Keeps files that are still empty, and confirms new ones once they have been empty for a while.
-    private func sort(_ found: [String: EmptiedFile], unread: [String]) async {
+    private func sort(_ found: [String: EmptiedFile], unread: Set<String>) async {
         for (id, file) in files where id != active?.file.id && !unread.contains(where: { file.path.hasPrefix($0 + "/") }) {
             files[id] = found[id].flatMap { $0.hash == file.hash ? $0 : nil }
         }
@@ -261,17 +281,23 @@ public actor EmptiedFileService {
     /// Finishes or undoes the restore a crash or a missing folder interrupted.
     private func settleUnfinished() async {
         guard active == nil, let record = store.state.active else { return }
-        let name = record.file.filename
+        let name = record.file.filename, wasReported = unfinished != nil
+        unfinished = nil
         do {
             switch try restorer.settle(record) {
             case .finished: await emit(.recovery, "Finished restoring “\(name)” after an interruption.", details: record.file.path)
             case .undone: await emit(.requeueFailed, "An interrupted restore of “\(name)” was undone.", details: "\(record.file.path)\nThe file wasn’t changed.")
-            case .waiting: break
+            case .waiting:
+                unfinished = "The restore of “\(name)” will be finished when “\(URL(fileURLWithPath: record.syncedFolder).lastPathComponent)” is available again."
             }
         } catch {
-            // A record that is still there is tried again. Reporting it each time would fill the history.
-            guard store.state.active == nil else { return }
-            await emit(.requeueFailed, "An interrupted restore of “\(name)” needs a look.", details: "\(record.file.path)\n\(error.localizedDescription)")
+            let details = "\(record.file.path)\n\(error.localizedDescription)"
+            guard store.state.active != nil else {
+                return await emit(.requeueFailed, "An interrupted restore of “\(name)” needs a look.", details: details)
+            }
+            // It's tried again at every check. Only the first failure goes into the history.
+            unfinished = "The restore of “\(name)” couldn’t be finished yet. It’s tried again every minute. \(error.localizedDescription)"
+            if !wasReported { await emit(.requeueFailed, "The restore of “\(name)” couldn’t be finished yet.", details: details) }
         }
     }
 

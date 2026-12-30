@@ -207,6 +207,71 @@ import Testing
         #expect(snapshot.problem != nil && snapshot.lastChecked == nil)
     }
 
+    /// One folder without permission must not hide its files, nor stop the check of everything else.
+    @Test func aFolderInsideThatCannotBeReadIsReportedAndKeepsItsFilesAndChoices() async throws {
+        let fixture = try await Fixture(); defer { fixture.drive.remove() }
+        for name in ["Work/Inside/Shown.mov", "Work/Inside/Ignored.mov"] { try fixture.drive.addEmptiedFile(name, name) }
+        let found = await fixture.find().files, inside = fixture.drive.folder.appendingPathComponent("Work/Inside").path
+        #expect(found.map(\.filename) == ["Ignored.mov", "Shown.mov"])
+        try await fixture.service.setIgnored(true, ids: [found[0].id])
+        let checked = await fixture.service.snapshot().lastChecked, other = try fixture.drive.addFile("Other.mov", "other")
+        chmod(inside, 0)
+        defer { chmod(inside, 0o700) }
+        // Synology keeps its records. The stand-in would drop what it can't list.
+        fixture.drive.isPassingChangesOn = false
+        // Before any search, and after one.
+        for isSearch in [false, true, false] {
+            fixture.wait(60)
+            await fixture.service.check(searching: isSearch)
+            let snapshot = await fixture.service.snapshot()
+            #expect(snapshot.problem == "“Inside” can’t be read right now, so it isn’t checked for empty files.")
+            #expect(snapshot.files.map(\.filename) == ["Shown.mov"] && snapshot.ignored.map(\.filename) == ["Ignored.mov"])
+            #expect(snapshot.lastChecked == checked)
+        }
+        // It can stay like this for good, so the whole folder isn't searched more often because of it.
+        try fixture.drive.empty(other)
+        for (wait, names) in [(3000, ["Shown.mov"]), (600, ["Other.mov", "Shown.mov"])] {
+            fixture.wait(TimeInterval(wait))
+            await fixture.service.check()
+            fixture.wait(60)
+            await fixture.service.check()
+            #expect(await fixture.service.snapshot().files.map(\.filename) == names)
+        }
+        chmod(inside, 0o700)
+        let snapshot = await fixture.find()
+        #expect(snapshot.problem == nil && snapshot.lastChecked != checked)
+        #expect(snapshot.files.map(\.filename) == ["Other.mov", "Shown.mov"] && snapshot.ignored.map(\.filename) == ["Ignored.mov"])
+        #expect(fixture.summaries == ["2 files are empty on this Mac, but not on the NAS.", "“Other.mov” is empty on this Mac, but not on the NAS."])
+    }
+
+    @Test func saysHowManyFoldersCannotBeRead() async throws {
+        let fixture = try await Fixture(); defer { fixture.drive.remove() }
+        let folders = ["A", "B", "C"].map { fixture.drive.folder.appendingPathComponent($0).path }
+        try fixture.drive.addEmptiedFile("C/Reel.mov", "footage")
+        fixture.watch(folders)
+        #expect(await fixture.find().problem == "“A” and another folder can’t be read right now, so they aren’t checked for empty files.")
+        chmod(folders[2], 0)
+        defer { chmod(folders[2], 0o700) }
+        #expect(await fixture.find().problem == "“A” and 2 other folders can’t be read right now, so they aren’t checked for empty files.")
+        // Folders that aren't watched anymore aren't mentioned.
+        fixture.watch([folders[2]])
+        await fixture.service.check()
+        #expect(await fixture.service.snapshot().problem == "“C” can’t be read right now, so it isn’t checked for empty files.")
+    }
+
+    /// The file's own folder can't be looked at either then, but it's the outer one that needs attention.
+    @Test func namesOnlyTheOutermostFolderThatCannotBeRead() async throws {
+        let fixture = try await Fixture(); defer { fixture.drive.remove() }
+        try fixture.drive.addEmptiedFile("Outer/Inner/Reel.mov", "footage")
+        #expect(await fixture.find().files.count == 1)
+        let outer = fixture.drive.folder.appendingPathComponent("Outer").path
+        chmod(outer, 0)
+        defer { chmod(outer, 0o700) }
+        let snapshot = await fixture.find()
+        #expect(snapshot.problem == "“Outer” can’t be read right now, so it isn’t checked for empty files.")
+        #expect(snapshot.files.count == 1)
+    }
+
     @Test func aSearchAskedForDuringACheckStillRuns() async throws {
         let fixture = try await Fixture(); defer { fixture.drive.remove() }
         try fixture.drive.addEmptiedFile("A.mov", "first")
@@ -390,11 +455,43 @@ import Testing
         #expect(await fixture.find().files.map(\.filename) == ["Reel.mov"])
     }
 
+    /// The file isn't in its folder until this works, so the user has to know.
+    @Test func saysThatAnInterruptedRestoreCannotBeFinishedYet() async throws {
+        let fixture = try await Fixture(); defer { fixture.drive.remove() }
+        let url = try fixture.drive.addEmptiedFile("Client/Reel.mov", "footage"), folder = url.deletingLastPathComponent().path
+        var record = try fixture.store.begin(try #require(try fixture.drive.emptied("Client/Reel.mov")), in: fixture.drive.folder.path)
+        try Data("footage".utf8).write(to: record.stagedURL)
+        record.digest = try FileIntegrity.sha256(record.stagedURL)
+        record.phase = .placing
+        try fixture.store.save(record)
+        try FileIntegrity.moveExclusively(url, record.setAsideURL)
+        chmod(folder, 0o500)
+        defer { chmod(folder, 0o700) }
+        for _ in 0..<3 {
+            await fixture.service.check()
+            let unfinished = await fixture.service.snapshot().unfinished
+            #expect(unfinished?.hasPrefix("The restore of “Reel.mov” couldn’t be finished yet. It’s tried again every minute. ") == true)
+        }
+        // Every try stays visible, but only the first goes into the history.
+        #expect(fixture.summaries == ["The restore of “Reel.mov” couldn’t be finished yet."])
+        chmod(folder, 0o700)
+        let away = fixture.drive.root.appendingPathComponent("Away")
+        try FileManager.default.moveItem(at: fixture.drive.folder, to: away)
+        await fixture.service.check()
+        #expect(await fixture.service.snapshot().unfinished == "The restore of “Reel.mov” will be finished when “Drive” is available again.")
+        try FileManager.default.moveItem(at: away, to: fixture.drive.folder)
+        await fixture.service.check()
+        #expect(await fixture.service.snapshot().unfinished == nil)
+        #expect(try String(contentsOf: url, encoding: .utf8) == "footage")
+        #expect(fixture.summaries == ["The restore of “Reel.mov” couldn’t be finished yet.", "Finished restoring “Reel.mov” after an interruption."])
+    }
+
     @Test func finishesAnInterruptedRestoreAtTheNextLaunch() async throws {
         let fixture = try await Fixture(); defer { fixture.drive.remove() }
         let url = try fixture.drive.addEmptiedFile("Reel.mov", "footage")
         var record = try fixture.store.begin(try #require(try fixture.drive.emptied("Reel.mov")), in: fixture.drive.folder.path)
         try Data("footage".utf8).write(to: record.stagedURL)
+        record.digest = try FileIntegrity.sha256(record.stagedURL)
         record.phase = .placing
         try fixture.store.save(record)
         try FileIntegrity.moveExclusively(url, record.setAsideURL)

@@ -125,7 +125,16 @@ Not verified live: `EmptiedFileRestorer` itself. Its steps match the ones done b
 
 An ordinary repair does not clear and download its copy, so it can still leave a file with the wrong size on record. If macOS later empties that file, it is found and offered for restore.
 
-The tests were checked by removing one safety check at a time. A few removals stay unnoticed because a later check catches the same case.
+Review found and fixed, before the first release:
+
+- Cleanup told its own copy by size and date. An edit that kept both would have been deleted, and after a crash an edited or shortened copy could have taken the file's place while the checked contents were thrown away. A copy is now deleted or placed only after its contents were compared again.
+- The last look at Synology's record came before the question whether an app is writing to the file. A version saved on the NAS in between would have been replaced. It now comes last.
+- The clearing at the end, for files that were online-only before, did not make sure that the file was still the restored one.
+- One folder without permission inside a watched one counted as checked, and Ignore choices in it were forgotten.
+- After Use Repair Copy, auto-fix could repair the same file again if the copy's date had changed since it was made.
+- Found while fixing these: a recovery that was interrupted itself could have deleted the file it had just put back; what an app saved to the old file right after the swap was deleted; a missing parent folder, or contents that were changed before the record of a finished recovery could be removed, blocked every further restore; and nothing said that an interrupted restore could not be finished.
+
+The tests were checked by removing one safety check at a time. Four of 91 removals stay unnoticed. Two are caught by a second check, and two need a failing disk or an edit in the middle of a read.
 
 ## Left as is, by policy
 
