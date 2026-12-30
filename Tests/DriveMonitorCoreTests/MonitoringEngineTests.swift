@@ -269,6 +269,9 @@ import Darwin
         let handle = try FileHandle(forWritingTo: file)
         try handle.seekToEnd()
         try handle.write(contentsOf: Data("more exported frames".utf8)); try handle.close()
+        // The write is stamped by the system clock. On a slow machine that is later than the fixture's
+        // clock, and the file would still count as too new after the stability wait below.
+        try FileManager.default.setAttributes([.modificationDate: fixture.clock.date()], ofItemAtPath: file.path)
         _ = try await fixture.engine.evaluateFile(file)
         fixture.clock.advance(301)
         _ = try await fixture.engine.evaluateFile(file)
