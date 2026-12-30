@@ -83,7 +83,7 @@ struct GitRepositoryChooser: View {
                           systemImage: "exclamationmark.triangle")
                 }
                 if gitFiles > 0 {
-                    Label("Skipped \(gitFiles) unsupported .git pointer \(gitFiles == 1 ? "file" : "files"). Linked worktrees and some submodules use these files.",
+                    Label("Skipped \(gitFiles) .git pointer \(gitFiles == 1 ? "file" : "files"). Submodules and linked worktrees use these. Adding the main repository covers their objects.",
                           systemImage: "info.circle")
                 }
                 if search.entries.isEmpty {

@@ -47,10 +47,11 @@ public enum GitSyncLogParser {
     static func observation(_ line: String, calendar: Calendar) -> GitSyncLogObservation? {
         guard let headerEnd = line.range(of: ") ["),
               let workerStart = line[..<headerEnd.lowerBound].firstIndex(of: "(") else { return nil }
-        let worker = String(line[line.index(after: workerStart)..<headerEnd.lowerBound])
-            .trimmingCharacters(in: .whitespaces)
-        let fields = worker.split(separator: ":")
+        // Synology pads short process and thread IDs with spaces, as in "( 1021: 3744)".
+        let fields = line[line.index(after: workerStart)..<headerEnd.lowerBound].split(separator: ":")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
         guard fields.count == 2, fields.allSatisfy({ UInt64($0) != nil }) else { return nil }
+        let worker = fields.joined(separator: ":")
         let message = line[headerEnd.upperBound...]
         if message.hasPrefix("ERROR] download-remote-handler.cpp("),
            let path = value(in: message, after: "Unable to handle locked/no permission file '", before: "'.", fromEnd: true),

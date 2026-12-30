@@ -40,7 +40,7 @@ Final-name provider acknowledgment → arm 6-hour Undo retention
 ```
 
 Git permission recovery is a separate pipeline. It watches the classic Synology Drive
-`daemon.log`, recognizes repeated permission failures on exact Git object/pack paths, verifies
+`daemon.log`, recognizes repeated permission failures on exact Git object-store paths, verifies
 the file, records the original mode, grants owner write, waits for a post-grant Synology success,
 and restores the mode. It does not create `FindingSnapshot` rows or use the retry/Undo pipeline.
 
@@ -67,7 +67,7 @@ Synology success for that path (or timeout/quit) → restore 0444
 - `Monitoring/` owns FSEvents, a cancellable, batched recursive metadata walk, follow-up timers for files that are still too new, and the only production `Process` that may launch `fileproviderctl`.
 - `Persistence/` is a SwiftData repository. Finding identity tolerates about a second of modification-date rounding.
 - `Requeue/` plans an attempt, clones or copies, hashes, polls, finalizes, and stores the undo archive.
-- `GitRecovery/` tails and parses Synology's classic sync daemon log, validates Git object/pack paths and checksums, journals temporary permission changes, and restores the exact original mode. It has its own settings, journal folder, and UI scope; it never uses `FindingSnapshot`, `RequeueJournal`, or retry siblings.
+- `GitRecovery/` tails and parses Synology's classic sync daemon log, validates the paths and checksums of Git's read-only files, journals temporary permission changes, and restores the exact original mode. It has its own settings, journal folder, and UI scope; it never uses `FindingSnapshot`, `RequeueJournal`, or retry siblings.
 
 `AutomaticRepairCoordinator` owns version dispatch and transient preflight cooldown policy. Durable operation records enforce committed ownership across launches. The session runs bounded follow-up for final filename acknowledgment even while new monitoring/repair dispatch is paused.
 
@@ -92,4 +92,4 @@ Each check records whether it wrote to the store, and the UI refreshes only when
 
 ## Tests
 
-`swift test` covers the parser against a captured `evaluate` transcript, confirmation (including "do not demote an actionable finding"), the planner, the executor with a fake command runner, the finalizer, and the undo archive. Git recovery tests use temporary Git object/pack files and synthetic daemon logs: permission transactions, checksum rejection, timeout restoration, launch recovery, and log rotation-adjacent parsing. Tests do not talk to a live File Provider or Synology Drive.
+`swift test` covers the parser against a captured `evaluate` transcript, confirmation (including "do not demote an actionable finding"), the planner, the executor with a fake command runner, the finalizer, and the undo archive. Git recovery tests use temporary Git object-store files and synthetic daemon logs: permission transactions, checksum rejection, timeout restoration, launch recovery, and log rotation-adjacent parsing. Tests do not talk to a live File Provider or Synology Drive.

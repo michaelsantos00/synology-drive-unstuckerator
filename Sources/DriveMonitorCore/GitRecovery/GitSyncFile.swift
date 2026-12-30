@@ -9,6 +9,10 @@ public enum GitSyncFileKind: String, Codable, Equatable, Sendable {
     case index
     case reverseIndex
     case mtimes
+    case bitmap
+    case promisor
+    case commitGraph
+    case commitGraphChain
 }
 
 public struct VerifiedGitSyncFile: Equatable, Sendable {
@@ -23,35 +27,50 @@ public struct VerifiedGitSyncFile: Equatable, Sendable {
 /// Validates and temporarily changes only the Git files that Git itself creates read-only.
 /// The byte contents are never written.
 public enum GitSyncFile {
-    /// A path is recognized by its shape before any filesystem access. `objects/pack` files
-    /// must use a standard `pack-<hash>.<ext>` name; loose objects use Git's fan-out directory.
+    /// A path is recognized by its shape before any filesystem access. Loose objects use Git's
+    /// fan-out directory, and files in `objects/pack` and `objects/info` must use Git's own names.
     public static func kind(for path: String) -> GitSyncFileKind? {
-        guard !path.hasSuffix("/") else { return nil }
-        let components = path.split(separator: "/").map(String.init)
-        guard let gitIndex = components.lastIndex(of: ".git"),
-              components.indices.contains(gitIndex + 1),
-              components[gitIndex + 1] == "objects" else { return nil }
-        let tail = Array(components.dropFirst(gitIndex + 2))
-        if tail.count == 2, tail[0].count == 2, isHex(tail[0]) {
-            let object = tail[1]
-            guard (object.count == 38 || object.count == 62), isHex(object) else { return nil }
-            return .looseObject
+        guard let object = store(for: path)?.object, let name = object.last else { return nil }
+        let directory = object.dropLast().joined(separator: "/")
+        switch directory {
+        case "pack":
+            guard let parts = hashedName(name) else { return nil }
+            switch (parts.prefix, parts.suffix) {
+            case ("pack-", ".pack"): return .pack
+            case ("pack-", ".idx"): return .index
+            case ("pack-", ".rev"): return .reverseIndex
+            case ("pack-", ".mtimes"): return .mtimes
+            case ("pack-", ".promisor"): return .promisor
+            case ("pack-", ".bitmap"), ("multi-pack-index-", ".bitmap"): return .bitmap
+            default: return nil
+            }
+        case "info":
+            return name == "commit-graph" ? .commitGraph : nil
+        case "info/commit-graphs":
+            if name == "commit-graph-chain" { return .commitGraphChain }
+            guard let parts = hashedName(name), parts.prefix == "graph-", parts.suffix == ".graph" else { return nil }
+            return .commitGraph
+        default:
+            return directory.count == 2 && isHash(directory + name) ? .looseObject : nil
         }
-        guard tail.count == 2, tail[0] == "pack" else { return nil }
-        let name = tail[1]
-        guard name.hasPrefix("pack-") else { return nil }
-        let remainder = name.dropFirst("pack-".count)
-        let pieces = remainder.split(separator: ".", omittingEmptySubsequences: false)
-        guard pieces.count == 2, (pieces[0].count == 40 || pieces[0].count == 64), isHex(String(pieces[0])) else {
-            return nil
-        }
-        switch pieces[1] {
-        case "pack": return .pack
-        case "idx": return .index
-        case "rev": return .reverseIndex
-        case "mtimes": return .mtimes
-        default: return nil
-        }
+    }
+
+    /// Finds the repository whose `.git` folder holds a path, and the path inside its object store.
+    /// A submodule's store is in its parent's `.git/modules/<name>/objects`. The name can contain
+    /// slashes, and even a folder called `objects`, so the last one marks the store.
+    static func store(for path: String) -> (repository: String, object: [String])? {
+        guard !path.hasSuffix("/"), let git = path.range(of: "/.git/", options: .backwards) else { return nil }
+        let components = path[git.upperBound...].split(separator: "/").map(String.init)
+        guard let objects = components.lastIndex(of: "objects"), objects + 1 < components.count,
+              objects == 0 || (objects > 1 && components[0] == "modules") else { return nil }
+        return (String(path[..<git.lowerBound]), Array(components[(objects + 1)...]))
+    }
+
+    /// Splits names such as `pack-<hash>.idx` and `multi-pack-index-<hash>.bitmap`.
+    private static func hashedName(_ name: String) -> (prefix: Substring, hash: String, suffix: Substring)? {
+        guard let dash = name.lastIndex(of: "-"), let dot = name[dash...].firstIndex(of: ".") else { return nil }
+        let hash = String(name[name.index(after: dash)..<dot])
+        return isHash(hash) ? (name[...dash], hash, name[dot...]) : nil
     }
 
     /// Verifies the file through an open descriptor and rechecks its directory entry after journaling.
@@ -220,8 +239,8 @@ public enum GitSyncFile {
         UInt64(UInt32(bitPattern: info.st_dev))
     }
 
-    private static func isHex(_ value: String) -> Bool {
-        !value.isEmpty && value.allSatisfy { $0.isASCII && $0.isHexDigit && !$0.isUppercase }
+    private static func isHash(_ value: String) -> Bool {
+        [40, 64].contains(value.utf8.count) && value.allSatisfy { $0.isASCII && $0.isHexDigit && !$0.isUppercase }
     }
 
     private static func hex(_ data: Data) -> String {
@@ -232,12 +251,11 @@ public enum GitSyncFile {
 
     private static func verifyContents(descriptor: Int32, kind: GitSyncFileKind, size: Int64, path: String) throws {
         let url = URL(fileURLWithPath: path)
-        let expectedName: String
-        if kind == .looseObject {
-            expectedName = url.deletingLastPathComponent().lastPathComponent + url.lastPathComponent
-        } else {
-            expectedName = String(url.deletingPathExtension().lastPathComponent.dropFirst("pack-".count))
-        }
+        let name = url.lastPathComponent
+        // Empty for the single commit graph and the chain, whose fixed names don't identify their contents.
+        let expectedName = kind == .looseObject
+            ? url.deletingLastPathComponent().lastPathComponent + name
+            : hashedName(name)?.hash ?? ""
         let hashLength = expectedName.utf8.count / 2
         switch kind {
         case .looseObject:
@@ -288,7 +306,67 @@ public enum GitSyncFile {
                 throw invalid("the \(kind.rawValue) hash does not match its filename")
             }
             try verifySidecarChecksums(descriptor: descriptor, size: size, hashLength: hashLength, packName: expectedName)
+        case .bitmap:
+            guard size >= 12 + 2 * hashLength else { throw invalid("the bitmap is too short") }
+            let header = try read(descriptor: descriptor, offset: 0, count: 12 + hashLength)
+            guard header.prefix(6) == Data("BITM".utf8) + Data([0, 1]) else { throw invalid("unsupported bitmap format") }
+            guard hex(header.suffix(hashLength)) == expectedName else {
+                throw invalid("the filename does not match the embedded pack checksum")
+            }
+            try verifyTrailingChecksum(descriptor: descriptor, size: size, hashLength: hashLength)
+        case .commitGraph:
+            try verifyCommitGraph(descriptor: descriptor, size: size, expectedName: expectedName)
+        case .commitGraphChain:
+            // Git stores no checksum here. Every line must be the whole hash of a different graph.
+            let hashes = try lines(descriptor: descriptor, size: size, limit: 64 * 1024)
+            guard let first = hashes.first, hashes.allSatisfy({ isHash($0) && $0.utf8.count == first.utf8.count }),
+                  Set(hashes).count == hashes.count else {
+                throw invalid("the commit graph chain is malformed")
+            }
+        case .promisor:
+            // Git stores no checksum here either. The file is empty or lists the objects and refs it fetched.
+            guard try lines(descriptor: descriptor, size: size, limit: 16 * 1024 * 1024).allSatisfy({ line in
+                let fields = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+                return fields.count == 2 && isHash(String(fields[0])) && !fields[1].isEmpty
+            }) else { throw invalid("the promisor list is malformed") }
         }
+    }
+
+    private static func verifyCommitGraph(descriptor: Int32, size: Int64, expectedName: String) throws {
+        guard size >= 8 else { throw invalid("the commit graph is too short") }
+        let header = try read(descriptor: descriptor, offset: 0, count: 8)
+        let hashLengths: [UInt8: Int] = [1: 20, 2: 32]
+        guard header.prefix(5) == Data("CGPH".utf8) + Data([1]), let hashLength = hashLengths[header[5]] else {
+            throw invalid("unsupported commit graph format")
+        }
+        // Each entry is a chunk's name and offset. A final entry gives the offset of the checksum.
+        let tableEnd = 8 + 12 * (Int64(header[6]) + 1)
+        let checksumStart = size - Int64(hashLength)
+        guard tableEnd <= checksumStart else { throw invalid("the commit graph is too short") }
+        let table = try read(descriptor: descriptor, offset: 8, count: Int(tableEnd) - 8)
+        let offsets = stride(from: 4, to: table.count, by: 12).map { entry in
+            table[entry..<(entry + 8)].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        }
+        guard offsets.first == UInt64(tableEnd), offsets.last == UInt64(checksumStart),
+              zip(offsets, offsets.dropFirst()).allSatisfy({ $0 <= $1 }) else {
+            throw invalid("the commit graph's size does not match its chunk table")
+        }
+        let checksum = try verifyTrailingChecksum(descriptor: descriptor, size: size, hashLength: hashLength)
+        guard expectedName.isEmpty || hex(checksum) == expectedName else {
+            throw invalid("the commit graph's name does not match its checksum")
+        }
+    }
+
+    /// Git ends every line with a newline, so text without one was cut short.
+    private static func lines(descriptor: Int32, size: Int64, limit: Int64) throws -> [String] {
+        guard size > 0 else { return [] }
+        guard size <= limit else { throw invalid("the file is too large") }
+        let data = try read(descriptor: descriptor, offset: 0, count: Int(size))
+        let newline = UInt8(ascii: "\n")
+        guard data.last == newline else { throw invalid("the last line is incomplete") }
+        // Split bytes, because Swift treats a carriage return and newline as a single character.
+        return data.dropLast().split(separator: newline, omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }
     }
 
     private static func verifySidecarChecksums(descriptor: Int32, size: Int64, hashLength: Int, packName: String) throws {

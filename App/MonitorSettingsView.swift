@@ -395,7 +395,7 @@ public struct MonitorSettingsView: View {
                 }
             }
             Section {
-                Text("Git recovery only changes permissions on validated files under .git/objects and .git/objects/pack. It never writes their contents, creates replacement files, or follows symbolic links. The app must be running to catch a retry loop; General → Open at Login keeps it available.")
+                Text("Git recovery only changes permissions on validated files in a repository’s object store: objects, packs, and commit graphs, including those of its submodules. It never writes their contents, creates replacement files, or follows symbolic links. The app must be running to catch a retry loop; General → Open at Login keeps it available.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
