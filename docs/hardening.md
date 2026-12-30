@@ -143,9 +143,16 @@ A second review found that the fixes for the first and the fifth of these were i
 - A crash right after Use Repair Copy moved the copy left auto-fix without its identity. That is now saved before the move.
 - Found while fixing these: a second running copy of the app could overwrite the restore record or clean up after a restore the first was still working on, and the menu said "No stuck uploads found" while files waited for a restore that could not be finished.
 
+A third review found that one of these fixes was still incomplete, and two more problems:
+
+- Whether an app has a copy open was asked before the deletion waited for its turn. An app that coordinates its work with others and went first could open the copy in between, and whatever it saved after that was lost. It is now asked when it is the deletion's turn.
+- After a crash between the two moves of the swap, the restored contents got the file's name back even when Synology's record already showed a newer version under it. They would have replaced that version on the NAS. They now stay beside it.
+- When a result could not be saved in Activity, as on a full disk, the restore's record was removed all the same. Then nothing said anymore where an app's saved work had been put. The record now stays until the result is saved.
+- Found while fixing these: a copy that was moved during its upload, for example because its folder was renamed, stayed there without a word; and a restore gave up when the Mac woke from sleep, because its time limits were dates.
+
 Found afterwards, in macOS's resource reports about the installed version: comparing or exporting a file kept all of its contents in memory, so a repair or restore needed as much memory as the file is large. Each block is now released before the next one is read.
 
-The tests were checked by removing one safety check at a time. One of 132 removals stays unnoticed. It needs an edit in the middle of a read.
+The tests were checked by removing one safety check at a time. One of 159 removals stays unnoticed. It needs an edit in the middle of a read.
 
 ## Left as is, by policy
 
