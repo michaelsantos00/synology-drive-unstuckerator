@@ -227,6 +227,26 @@ import Testing
         #expect(fixture.drive.paused >= .seconds(1800))
     }
 
+    /// When the Mac wakes up, any date set as a limit has passed, although nothing went wrong.
+    @Test(arguments: [EmptiedFileStep.uploading, .checking, .confirming]) func goesOnAfterTheMacSlept(during step: EmptiedFileStep) async throws {
+        let fixture = try Fixture(); defer { fixture.drive.remove() }
+        let drive = fixture.drive, pauses = Mutex(0)
+        if step == .uploading { drive.checksUntilUploaded = 5 }
+        drive.duringPause = { drive in
+            drive.clock += 8 * 3600
+            guard pauses.withLock({ $0 += 1; return $0 }) == 6 else { return }
+            (drive.answersDownloads, drive.isPassingChangesOn) = (true, true)
+        }
+        let outcome = try await fixture.restore(try fixture.file()) { current in
+            guard current == step else { return }
+            if step == .checking { drive.answersDownloads = false }
+            if step == .confirming { drive.isPassingChangesOn = false }
+        }
+        #expect(outcome == .replaced(isConfirmed: true))
+        #expect(pauses.withLock { $0 } >= 6)
+        try fixture.expectRestored()
+    }
+
     @Test func needsRoomForTheCopyAndTheCheck() async throws {
         let fixture = try Fixture(); defer { fixture.drive.remove() }
         let file = try fixture.file(), required = 42 + DiskSpacePolicy().reserve

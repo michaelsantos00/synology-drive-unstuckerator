@@ -44,8 +44,8 @@ final class SynologyStandIn: @unchecked Sendable {
     var refusesToClear = false
     /// False while Synology Drive doesn't send any file back.
     var answersDownloads = true
-    /// While uploads are held, time stands still too, so a restore can't give up before the test has acted.
-    private var isTimeStopped = false
+    /// While uploads are held, checks of new files get no answer, so a restore can't give up before the test has acted.
+    private var isHoldingUploads = false
     /// False while Synology Drive hears nothing about changes to the folder.
     var isPassingChangesOn = true
     /// Runs before each status check, so a test can change something mid-restore.
@@ -54,6 +54,8 @@ final class SynologyStandIn: @unchecked Sendable {
     var beforeSwap: (@Sendable (SynologyStandIn) throws -> Void)?
     /// Runs when anything else is about to be deleted and it asks the same about that: a copy, or the old file.
     var beforeDeletion: (@Sendable (SynologyStandIn, URL) throws -> Void)?
+    /// Runs in each pause of a restore.
+    var duringPause: (@Sendable (SynologyStandIn) -> Void)?
     private(set) var cleared: [String] = []
     private(set) var paused: Duration = .zero
 
@@ -93,8 +95,8 @@ final class SynologyStandIn: @unchecked Sendable {
     }
 
     /// New files don't finish uploading until `releaseUploads`. One that was already waiting never does.
-    func holdUploads() { lock.withLock { (checksUntilUploaded, isTimeStopped) = (.max, true) } }
-    func releaseUploads() { lock.withLock { (checksUntilUploaded, isTimeStopped) = (1, false) } }
+    func holdUploads() { lock.withLock { (checksUntilUploaded, isHoldingUploads) = (.max, true) } }
+    func releaseUploads() { lock.withLock { (checksUntilUploaded, isHoldingUploads) = (1, false) } }
 
     var catalog: SynologyCatalog { SynologyCatalog(data: data, scratch: support.appendingPathComponent("Reading")) }
 
@@ -189,7 +191,11 @@ final class SynologyStandIn: @unchecked Sendable {
 
     var system: EmptiedFileSystem {
         EmptiedFileSystem(
-            evaluate: { [self] path in try evaluate(path) },
+            evaluate: { [self] path in
+                let answer = try evaluate(path)
+                while path.contains(".__requeued-"), lock.withLock({ isHoldingUploads }) { try await Task.sleep(for: .milliseconds(5)) }
+                return answer
+            },
             isOpenForWriting: { [self] path in
                 // The real check waits its turn when others are running, and canceling ends that.
                 try Task.checkCancellation()
@@ -221,11 +227,11 @@ final class SynologyStandIn: @unchecked Sendable {
             mountedFolders: { [self] share in lock.withLock { share == task.shareName ? mounted : [] } },
             pause: { [self] duration in
                 try Task.checkCancellation()
-                guard !lock.withLock({ isTimeStopped }) else { return try await Task.sleep(for: .milliseconds(1)) }
                 lock.withLock {
                     paused += duration
                     clock += Double(duration.components.seconds)
                 }
+                duringPause?(self)
                 await Task.yield()
             },
             now: { [self] in lock.withLock { clock } })

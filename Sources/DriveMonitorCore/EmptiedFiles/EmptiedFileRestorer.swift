@@ -314,8 +314,7 @@ struct EmptiedFileRestorer: Sendable {
 
     /// Waits until Synology Drive has the copy, and returns its item there. Nil when the upload failed for good.
     private func upload(_ copy: URL, of record: EmptiedFileRestore, in task: SynologyCatalog.SyncTask) async throws -> Int64? {
-        let deadline = deadline(for: record.file.size)
-        while true {
+        for _ in 0..<Self.checks(for: record.file.size) {
             try await system.pause(Self.checkInterval)
             guard isUntouched(copy.path, record) else { throw EmptiedFileError.changed("The new copy was changed or removed while it was uploading, so the file wasn’t replaced.") }
             // A check that fails says nothing about the upload. The next one may answer.
@@ -330,8 +329,8 @@ struct EmptiedFileRestorer: Sendable {
                 return id
             default: break
             }
-            guard system.now() < deadline else { throw EmptiedFileError.timedOut("Synology Drive didn’t finish uploading the new copy.") }
         }
+        throw EmptiedFileError.timedOut("Synology Drive didn’t finish uploading the new copy.")
     }
 
     private func clears(_ copy: URL, of record: EmptiedFileRestore) async throws -> Bool {
@@ -345,19 +344,19 @@ struct EmptiedFileRestorer: Sendable {
     }
 
     private func download(_ url: URL, size: Int64) async throws {
-        let deadline = deadline(for: size)
-        var checks = 0
-        while system.isOnlineOnly(url) {
-            guard system.now() < deadline else { throw EmptiedFileError.timedOut("Synology Drive didn’t send the file back.") }
+        for check in 0..<Self.checks(for: size) {
             // Ask again now and then, in case a request was lost.
-            if checks.isMultiple(of: 12) { try? system.download(url) }
-            checks += 1
-            if system.isOnlineOnly(url) { try await system.pause(Self.checkInterval) }
+            if check.isMultiple(of: 12), system.isOnlineOnly(url) { try? system.download(url) }
+            guard system.isOnlineOnly(url) else { return }
+            try await system.pause(Self.checkInterval)
         }
+        if system.isOnlineOnly(url) { throw EmptiedFileError.timedOut("Synology Drive didn’t send the file back.") }
     }
 
+    /// Time limits are counted in checks. A date would pass while the Mac sleeps, and then a restore would end although nothing is wrong.
+    private static func checks(in seconds: Int64) -> Int { Int(seconds / checkInterval.components.seconds) }
     /// Half an hour, or longer when the file would take that long at 250 KB/s.
-    private func deadline(for size: Int64) -> Date { system.now().addingTimeInterval(max(1800, Double(size) / 250_000)) }
+    private static func checks(for size: Int64) -> Int { checks(in: max(1800, size / 250_000)) }
 
     // MARK: - Taking the file's place
 
@@ -387,9 +386,10 @@ struct EmptiedFileRestorer: Sendable {
     /// Whether Synology Drive recorded the new item under the file's name within ten minutes. macOS can hold the name back while it
     /// finishes with the old item. The contents are safe either way.
     private func reachesSynology(_ record: EmptiedFileRestore, item id: Int64, in task: SynologyCatalog.SyncTask) async -> Bool {
-        let path = record.file.path, deadline = system.now().addingTimeInterval(600)
-        // Once someone moved, replaced, or edited the file, this can't be answered anymore.
-        while system.now() < deadline, isUntouched(path, record) {
+        let path = record.file.path
+        for _ in 0..<Self.checks(in: 600) {
+            // Once someone moved, replaced, or edited the file, this can't be answered anymore.
+            guard isUntouched(path, record) else { return false }
             if let status = try? await system.evaluate(path), case .item(let state) = status, state.itemIdentifier == String(id),
                EvaluationClassification.classify(status) == .uploaded,
                let item = try? catalog.withItems(of: task, { try $0.item(at: task.relativePath(of: path)) }), item.id == id { return true }
