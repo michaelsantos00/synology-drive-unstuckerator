@@ -54,7 +54,8 @@ import Testing
                 let snapshot = await service.snapshot()
                 if isDone(snapshot) { return snapshot }
                 try #require(ContinuousClock.now < deadline, "The restore never got this far.")
-                await Task.yield()
+                // A loop without a pause can keep every core busy, and then the restore's low-priority work gets no turn.
+                try await Task.sleep(for: .milliseconds(5))
             }
         }
     }

@@ -63,8 +63,8 @@ import Testing
         #expect(getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) == before)
     }
 
-    @Test(arguments: [("//michael@nas.local/Work", "Work"), ("//GUEST:@10.0.0.2/Client%20Work", "Client Work"),
-                      ("//michael@nas.local/Work/Sub", nil), ("/dev/disk3s1", nil), ("//nas.local", nil)] as [(String, String?)])
+    @Test(arguments: [("//me@nas.local/Work", "Work"), ("//GUEST:@10.0.0.2/Client%20Work", "Client Work"),
+                      ("//me@nas.local/Work/Sub", nil), ("/dev/disk3s1", nil), ("//nas.local", nil)] as [(String, String?)])
     func readsShareNames(source: String, name: String?) {
         #expect(MountedShares.shareName(source) == name)
     }

@@ -146,7 +146,9 @@ private struct GitFixture {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.currentDirectoryURL = root
         process.arguments = arguments
-        process.environment = ["PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"]
+        // Git before 2.41, which older Xcodes include, writes reverse indexes only when asked.
+        process.environment = ["PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                               "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "pack.writeReverseIndex", "GIT_CONFIG_VALUE_0": "true"]
         let output = Pipe()
         process.standardOutput = output
         process.standardError = output
@@ -263,7 +265,7 @@ private struct GitFixture {
         try fixture.git(["update-ref", "refs/tags/test-blob", id])
         try Data("unreachable".utf8).write(to: payload)
         try fixture.git(["hash-object", "-w", "payload"])
-        try fixture.git(["-c", "pack.writeReverseIndex=true", "repack", "--cruft", "-d", "-q"])
+        try fixture.git(["repack", "--cruft", "-d", "-q"])
         let directory = fixture.root.appendingPathComponent(".git/objects/pack")
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         #expect(Set(files.map(\.pathExtension)) == ["pack", "idx", "rev", "mtimes"])
