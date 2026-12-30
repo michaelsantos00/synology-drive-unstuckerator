@@ -51,6 +51,8 @@ struct EmptiedFileRestorer: Sendable {
         record.digest = try await stage(source, for: record, report: report)
         let copy = try await provenCopy(&record, in: task, report: report)
         await report(.placing)
+        // For a file that is gone, the question below only gives an error that doesn't say so.
+        try confirm(file)
         guard try await !system.isOpenForWriting(file.path) else {
             throw EmptiedFileError.changed("An app has this file open for writing, so it wasn’t replaced. Close it there and try again.")
         }
@@ -72,7 +74,7 @@ struct EmptiedFileRestorer: Sendable {
         guard var record = try await offloaded({ try placed(interrupted) }) else { return .undone(try await undo(interrupted)) }
         var notes: [EmptiedFileNote] = []
         if let copy = record.copy, copy.path != record.file.path { notes.append(.nameTaken(copy.name)) }
-        if let copy = record.replacedCopy, let name = try await discard(copy, of: record) { notes.append(.copyLeftBehind(name)) }
+        if let copy = record.replacedCopy, let note = try await discard(copy, of: record) { notes.append(note) }
         if !LocalFileState.isGone(record.setAsideURL.path) {
             // It's out of the synced folder, so nothing new opens it. Once no app can save to it, that stays so.
             guard try await !system.isOpenForWriting(record.setAsideURL.path) else { return .openElsewhere }
@@ -107,9 +109,7 @@ struct EmptiedFileRestorer: Sendable {
             // Something happened to the copy since it was checked. The work folder still has the contents.
             guard try FileIntegrity.sha256(record.stagedURL) == record.digest else { throw EmptiedFileError.storage("Its saved contents are damaged.") }
             // An earlier cleanup that stopped right before the move below already has this file on record. Then the other copy is, too.
-            if let copy = record.copy, try copy.inode != FileIntegrity.identity(record.stagedURL).inode {
-                record.replacedCopy = LocalFileState.isGone(copy.path) ? nil : copy
-            }
+            if let copy = record.copy, try copy.inode != FileIntegrity.identity(record.stagedURL).inode { record.replacedCopy = copy }
             try FileManager.default.createDirectory(at: original.deletingLastPathComponent(), withIntermediateDirectories: true)
             let isNameFree = try LocalFileState.isGone(original.path) && !hasOtherVersion(record.file)
             try move(record.stagedURL, to: isNameFree ? original : freeURL(beside: original), for: &record)
@@ -135,8 +135,8 @@ struct EmptiedFileRestorer: Sendable {
         guard let copy = record.copy else { return [] }
         // With the original in neither place, the copy could be all that's left of the file.
         let isLast = record.phase == .placing && LocalFileState.isGone(record.file.path) && !LocalFileState.isGone(copy.path)
-        guard let name = try await isLast ? copy.name : discard(copy, of: record) else { return [] }
-        return [.copyLeftBehind(name)]
+        let note = try await isLast ? .copyLeftBehind(copy.name) : discard(copy, of: record)
+        return note.map { [$0] } ?? []
     }
 
     /// Removes the old, empty file. When an app saved something to it after the swap, that goes beside the restored file instead.
@@ -156,9 +156,9 @@ struct EmptiedFileRestorer: Sendable {
         return record
     }
 
-    /// Removes a copy from beside the original. Returns its name instead when it has to stay, because an app may have changed it or
-    /// can still save to it.
-    private func discard(_ copy: EmptiedFileRestore.Copy, of record: EmptiedFileRestore) async throws -> String? {
+    /// Removes a copy from beside the original. When it has to stay, because someone changed or moved it or an app can still save to it,
+    /// this returns what the user has to know.
+    private func discard(_ copy: EmptiedFileRestore.Copy, of record: EmptiedFileRestore) async throws -> EmptiedFileNote? {
         // Under the original's own name it's the restored file, never a leftover.
         guard copy.path != record.file.path else { return nil }
         // macOS touches a file's metadata at any time. That only means checking it again.
@@ -170,7 +170,13 @@ struct EmptiedFileRestorer: Sendable {
             if removal == .removed { return nil }
             if removal == .kept { break }
         }
-        return LocalFileState.isGone(copy.path) ? nil : copy.name
+        guard LocalFileState.isGone(copy.path) else { return .copyLeftBehind(copy.name) }
+        // It moved along when someone renamed its folder, or they moved it. It may be theirs now.
+        guard let path = LocalFileState.path(ofInode: copy.inode, onVolumeOf: record.syncedFolder) else { return nil }
+        let place = URL(fileURLWithPath: path), folder = place.deletingLastPathComponent()
+        // In the work folder it's one that never got out of there.
+        guard LocalFileState(folder.path)?.inode != LocalFileState(record.workFolder)?.inode else { return nil }
+        return .copyMoved(place.lastPathComponent, folder: folder.lastPathComponent)
     }
 
     // MARK: - Before anything changes
@@ -282,7 +288,7 @@ struct EmptiedFileRestorer: Sendable {
                 failure = .notUploaded
             }
             if let copy = record.copy, try await discard(copy, of: record) != nil {
-                throw EmptiedFileError.changed("The new copy was changed or is open in an app, so the file wasn’t replaced.")
+                throw EmptiedFileError.changed("The new copy was changed, moved, or is open in an app, so the file wasn’t replaced.")
             }
         }
         throw failure
@@ -316,7 +322,9 @@ struct EmptiedFileRestorer: Sendable {
     private func upload(_ copy: URL, of record: EmptiedFileRestore, in task: SynologyCatalog.SyncTask) async throws -> Int64? {
         for _ in 0..<Self.checks(for: record.file.size) {
             try await system.pause(Self.checkInterval)
-            guard isUntouched(copy.path, record) else { throw EmptiedFileError.changed("The new copy was changed or removed while it was uploading, so the file wasn’t replaced.") }
+            guard isUntouched(copy.path, record) else {
+                throw EmptiedFileError.changed("The new copy was changed, moved, or removed while it was uploading, so the file wasn’t replaced.")
+            }
             // A check that fails says nothing about the upload. The next one may answer.
             let status = try? await system.evaluate(copy.path)
             switch status.map(EvaluationClassification.classify) {
@@ -368,7 +376,7 @@ struct EmptiedFileRestorer: Sendable {
         try FileIntegrity.coordinated(original: original, retry: copy.url) { _, _ in
             // macOS can touch the copy's metadata at any time, so a difference there only means comparing the contents again.
             guard try FileIntegrity.identity(copy.url) == checked || intactCopy(of: record) != nil else {
-                throw EmptiedFileError.changed("The new copy was changed or removed, so the file wasn’t replaced.")
+                throw EmptiedFileError.changed("The new copy was changed, moved, or removed, so the file wasn’t replaced.")
             }
             // The upload can take hours. This comes last, so that nothing saved here or on the NAS in the meantime is replaced.
             try confirm(record.file)

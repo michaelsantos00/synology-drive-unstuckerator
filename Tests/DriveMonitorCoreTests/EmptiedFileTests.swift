@@ -56,6 +56,29 @@ import Testing
         #expect(throws: POSIXError.self) { try EmptyFileSearch.files(in: locked) }
     }
 
+    @Test func findsAFileThatWasMovedButNotOneThatWasThrownAway() throws {
+        let drive = try SynologyStandIn(); defer { drive.remove() }
+        let file = try drive.addFile("Client/Reel.mov", "footage"), inode = try #require(LocalFileState(file.path)).inode
+        let place = { LocalFileState.path(ofInode: inode, onVolumeOf: drive.folder.path).map { $0.split(separator: "/").suffix(2).joined(separator: "/") } }
+        #expect(place() == "Client/Reel.mov")
+        let renamed = drive.folder.appendingPathComponent("Renamed"), trash = drive.root.appendingPathComponent(".Trash")
+        try FileManager.default.moveItem(at: file.deletingLastPathComponent(), to: renamed)
+        #expect(place() == "Renamed/Reel.mov")
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        let thrownAway = trash.appendingPathComponent("Reel.mov")
+        try FileManager.default.moveItem(at: renamed.appendingPathComponent("Reel.mov"), to: thrownAway)
+        #expect(place() == nil)
+        // A deleted file still exists for as long as an app has it open.
+        let putBack = renamed.appendingPathComponent("Reel.mov")
+        try FileManager.default.moveItem(at: thrownAway, to: putBack)
+        #expect(place() == "Renamed/Reel.mov")
+        let app = try FileHandle(forWritingTo: putBack)
+        defer { try? app.close() }
+        try FileManager.default.removeItem(at: putBack)
+        #expect(place() == nil)
+        #expect(LocalFileState.path(ofInode: inode, onVolumeOf: drive.root.appendingPathComponent("Missing").path) == nil)
+    }
+
     @Test func searchPutsBackTheThreadsDownloadSetting() throws {
         let drive = try SynologyStandIn(); defer { drive.remove() }
         let before = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)

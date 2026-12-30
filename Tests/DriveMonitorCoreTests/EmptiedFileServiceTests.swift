@@ -821,10 +821,28 @@ import Testing
         let snapshot = try await fixture.settle()
         let copy = try #require(drive.names.first { $0.contains(".__requeued-") })
         let note = "The temporary copy “\(copy)” was changed, is in use, or couldn’t be removed. Check it before you delete it."
-        let failure = "The new copy was changed or is open in an app, so the file wasn’t replaced."
+        let failure = "The new copy was changed, moved, or is open in an app, so the file wasn’t replaced."
         #expect(snapshot.failures == (isCanceled ? [:] : [id: "\(failure) \(note)"]))
         #expect(fixture.summaries.dropFirst() == (isCanceled ? [] : ["“Reel.mov” couldn’t be restored."]) + ["A temporary copy is still beside “Reel.mov”."])
         #expect(fixture.details.last?.hasSuffix(note) == true)
+    }
+
+    /// Otherwise the copy stays there unnoticed, and Synology Drive syncs it to every Mac.
+    @Test func saysWhereACopyWentWhoseFolderWasRenamed() async throws {
+        let fixture = try await Fixture(); defer { fixture.drive.remove() }
+        let folder = try fixture.drive.addEmptiedFile("Client/Reel.mov", "footage").deletingLastPathComponent()
+        let id = try #require(await fixture.find().files.first?.id), copy = Mutex("")
+        fixture.drive.beforeCheck = { drive, path in
+            drive.beforeCheck = nil
+            copy.withLock { $0 = URL(fileURLWithPath: path).lastPathComponent }
+            try FileManager.default.moveItem(at: folder, to: drive.folder.appendingPathComponent("Renamed"))
+        }
+        await fixture.service.restore([id])
+        try await fixture.settle()
+        #expect(fixture.summaries.dropFirst() == ["“Reel.mov” couldn’t be restored.", "A temporary copy of “Reel.mov” was moved during its restore."])
+        let note = "The temporary copy is now “\(copy.withLock { $0 })” in the folder “Renamed”. Check it before you delete it."
+        #expect(fixture.details.last?.hasSuffix(note) == true)
+        #expect(fixture.store.state.active == nil)
     }
 
     /// Two copies of this app can run at once. Neither may finish or undo a restore the other one is working on.

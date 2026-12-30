@@ -24,6 +24,18 @@ struct LocalFileState: Equatable, Sendable {
         var info = stat()
         return lstat(path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
     }
+
+    /// Where the file with this inode is now, if it's still on the volume of `folder` and not in the Trash.
+    static func path(ofInode inode: UInt64, onVolumeOf folder: String) -> String? {
+        var volume = statfs()
+        guard statfs(folder, &volume) == 0 else { return nil }
+        let path = withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(MAXPATHLEN)) { buffer in
+            fsgetpath(buffer.baseAddress!, buffer.count, &volume.f_fsid, inode) > 0 ? String(cString: buffer.baseAddress!) : nil
+        }
+        // On other volumes than the home folder's, the Trash is called .Trashes.
+        guard let path, !path.contains("/.Trash") else { return nil }
+        return path
+    }
 }
 
 enum EmptyFileSearch {
