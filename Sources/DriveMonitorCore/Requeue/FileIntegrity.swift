@@ -37,9 +37,12 @@ public enum FileIntegrity {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty {
+        // Without a pool for every block, all of them stay in memory until the whole file is read.
+        while try autoreleasepool(invoking: {
+            guard let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty else { return false }
             hasher.update(data: data)
-        }
+            return true
+        }) {}
         var opened = stat()
         guard fstat(fd, &opened) == 0,
               UInt64(opened.st_ino) == before.inode, UInt64(opened.st_dev) == before.device,

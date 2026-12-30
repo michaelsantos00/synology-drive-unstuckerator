@@ -299,14 +299,13 @@ enum FileIdentity {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while true {
+        // A pool for every block, as in FileIntegrity.sha256.
+        while try autoreleasepool(invoking: {
             try Task.checkCancellation()
-            let chunk = try handle.read(upToCount: 1024 * 1024) ?? Data()
-            if chunk.isEmpty {
-                break
-            }
+            guard let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty else { return false }
             hasher.update(data: chunk)
-        }
+            return true
+        }) {}
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 

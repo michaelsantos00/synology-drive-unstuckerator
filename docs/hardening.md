@@ -134,6 +134,8 @@ Review found and fixed, before the first release:
 - After Use Repair Copy, auto-fix could repair the same file again if the copy's date had changed since it was made.
 - Found while fixing these: a recovery that was interrupted itself could have deleted the file it had just put back; what an app saved to the old file right after the swap was deleted; a missing parent folder, or contents that were changed before the record of a finished recovery could be removed, blocked every further restore; and nothing said that an interrupted restore could not be finished.
 
+Found afterwards, in macOS's resource reports about the installed version: comparing or exporting a file kept all of its contents in memory, so a repair or restore needed as much memory as the file is large. Each block is now released before the next one is read.
+
 The tests were checked by removing one safety check at a time. Four of 91 removals stay unnoticed. Two are caught by a second check, and two need a failing disk or an edit in the middle of a read.
 
 ## Left as is, by policy
