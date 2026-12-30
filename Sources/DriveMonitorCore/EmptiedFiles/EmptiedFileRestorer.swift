@@ -149,10 +149,12 @@ struct EmptiedFileRestorer: Sendable {
         guard copy.path != record.file.path else { return nil }
         // macOS touches a file's metadata at any time. That only means checking it again.
         for _ in 0..<3 where !LocalFileState.isGone(copy.path) {
-            guard let checked = try await offloaded({ replaceableIdentity(of: copy, record) }),
-                  try await !system.isOpenForWriting(copy.path),
-                  let isRemoved = try? await offloaded({ try FileIntegrity.remove(copy.url, ifStill: checked) }) else { break }
-            if isRemoved { return nil }
+            let removal = try await offloaded { () throws -> FileIntegrity.Removal in
+                guard let checked = replaceableIdentity(of: copy, record) else { return .kept }
+                return try FileIntegrity.remove(copy.url, ifStill: checked) { try awaited { try await system.isOpenForWriting(copy.path) } }
+            }
+            if removal == .removed { return nil }
+            if removal == .kept { break }
         }
         return LocalFileState.isGone(copy.path) ? nil : copy.name
     }

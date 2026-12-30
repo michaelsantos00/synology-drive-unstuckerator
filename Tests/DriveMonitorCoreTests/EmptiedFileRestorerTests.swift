@@ -95,6 +95,17 @@ import Testing
         if keepingDate { try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path) }
     }
 
+    /// macOS's own answer. On a busy Mac it can take longer than the app waits for it. The app then asks again a minute later.
+    @Sendable private static func isReallyOpenForWriting(_ path: String) async throws -> Bool {
+        let deadline = ContinuousClock.now + .seconds(60)
+        while true {
+            do { return try await SystemOpenWriteProbe().isOpenForWriting(path: path) } catch {
+                guard ContinuousClock.now < deadline else { throw error }
+                try await Task.sleep(for: .milliseconds(200))
+            }
+        }
+    }
+
     @Test func restoresFromTheMountedShare() async throws {
         let fixture = try Fixture(remotePath: "/Projects/"); defer { fixture.drive.remove() }
         let file = try fixture.file()
@@ -499,6 +510,36 @@ import Testing
         #expect(try fixture.copies == [fixture.contents])
         #expect(try fixture.notes == [.copyLeftBehind(fixture.sibling())])
         #expect(try fixture.drive.emptied(fixture.path) == file)
+    }
+
+    /// An app that coordinates its work with others can have its turn first, and the file open by the time the deletion gets its own.
+    @Test func keepsACopyThatAnAppOpenedWhileTheDeletionWaited() async throws {
+        let fixture = try Fixture(); defer { fixture.drive.remove() }
+        let copy = try #require(try interrupted(fixture, phase: .published).copy)
+        var system = fixture.drive.system
+        let isOnlineOnly = system.isOnlineOnly, comparing = DispatchSemaphore(value: 0)
+        system.isOnlineOnly = { url in
+            comparing.signal()
+            return isOnlineOnly(url)
+        }
+        system.isOpenForWriting = Self.isReallyOpenForWriting
+        let restorer = EmptiedFileRestorer(catalog: fixture.drive.catalog, store: fixture.store, system: system)
+        var cleanup: Task<EmptiedFileRestorer.Settlement, any Error>?
+        var opened: Result<FileHandle, any Error>?, coordinationError: NSError?
+        NSFileCoordinator().coordinate(writingItemAt: copy.url, options: .forMerging, error: &coordinationError) { _ in
+            cleanup = Task.detached { try await fixture.settle(with: restorer) }
+            _ = comparing.wait(timeout: .now() + 5)
+            // By now the deletion waits for this. If it's late, it sees the open file at once.
+            Thread.sleep(forTimeInterval: 0.3)
+            opened = Result { try FileHandle(forWritingTo: copy.url) }
+        }
+        #expect(coordinationError == nil)
+        let app = try #require(opened).get()
+        defer { try? app.close() }
+        #expect(try await #require(cleanup).value == .undone([.copyLeftBehind(copy.name)]))
+        try app.truncate(atOffset: 0)
+        try app.write(contentsOf: Data("new work".utf8))
+        #expect(try fixture.copies == ["new work"])
     }
 
     /// macOS updates a file's metadata on its own, also right before the deletion.
@@ -907,16 +948,7 @@ import Testing
         defer { try? app.close() }
         let record = try interrupted(fixture, phase: .placed, originalSetAside: true, copyPlaced: true)
         var system = fixture.drive.system
-        system.isOpenForWriting = { path in
-            // On a busy Mac the answer can take longer than the app waits for it. The app then asks again a minute later.
-            let deadline = ContinuousClock.now + .seconds(60)
-            while true {
-                do { return try await SystemOpenWriteProbe().isOpenForWriting(path: path) } catch {
-                    guard ContinuousClock.now < deadline else { throw error }
-                    try await Task.sleep(for: .milliseconds(200))
-                }
-            }
-        }
+        system.isOpenForWriting = Self.isReallyOpenForWriting
         let restorer = EmptiedFileRestorer(catalog: fixture.drive.catalog, store: fixture.store, system: system)
         for _ in 0..<2 { #expect(try await fixture.settle(with: restorer) == .openElsewhere) }
         #expect(try fixture.read() == fixture.contents)

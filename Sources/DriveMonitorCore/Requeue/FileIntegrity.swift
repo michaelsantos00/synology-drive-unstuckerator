@@ -68,21 +68,29 @@ public enum FileIntegrity {
         }
     }
 
-    /// Deletes a file under file coordination, but only while it's exactly the one that was checked. False when it isn't anymore.
-    static func remove(_ url: URL, ifStill checked: RetryFileIdentity) throws -> Bool {
-        var coordinationError: NSError?
-        var result: Result<Bool, Error>?
+    enum Removal: Equatable, Sendable {
+        case removed
+        /// It isn't the file that was checked anymore.
+        case changed
+        /// An app can save to it, or macOS doesn't allow the deletion.
+        case kept
+    }
+
+    /// Deletes a file under file coordination, but only while it's exactly the one that was checked and no app can save to it.
+    /// Throws only when `isInUse` can't tell. That question belongs inside: an app that had its turn before this may have opened the file.
+    static func remove(_ url: URL, ifStill checked: RetryFileIdentity, isInUse: () throws -> Bool) throws -> Removal {
+        var result: Result<Removal, Error>?
         // The accessor gets another location when the file was moved while this waited. Nothing may be deleted there.
-        NSFileCoordinator().coordinate(writingItemAt: url, options: .forDeleting, error: &coordinationError) { _ in
+        NSFileCoordinator().coordinate(writingItemAt: url, options: .forDeleting, error: nil) { _ in
             result = Result {
-                guard (try? identity(url)) == checked else { return false }
-                guard unlink(url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-                return true
+                guard (try? identity(url)) == checked else { return .changed }
+                guard try !isInUse() else { return .kept }
+                // The answer can take seconds.
+                guard (try? identity(url)) == checked else { return .changed }
+                return unlink(url.path) == 0 ? .removed : .kept
             }
         }
-        if let coordinationError { throw coordinationError }
-        guard let result else { throw RetryFinalizerError.unreadable(url.path) }
-        return try result.get()
+        return try result?.get() ?? .kept
     }
 
     /// All checks and moves stay inside the two coordinated accessors, without suspension.

@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Everything a restore asks of macOS, so tests can stand in for it.
 public struct EmptiedFileSystem: Sendable {
@@ -65,4 +66,17 @@ func offloaded<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async th
     try await withCheckedThrowingContinuation { continuation in
         DispatchQueue.global(qos: .utility).async { continuation.resume(with: Result { try autoreleasepool(invoking: work) }) }
     }
+}
+
+/// Waits for an answer where nothing can suspend, such as under file coordination. Only inside `offloaded`: Swift's shared threads mustn't block.
+func awaited<T: Sendable>(_ question: @escaping @Sendable () async throws -> T) throws -> T {
+    let answer = Mutex<Result<T, any Error>>(.failure(CancellationError())), isAnswered = DispatchSemaphore(value: 0)
+    Task.detached(priority: .utility) {
+        let result: Result<T, any Error>
+        do { result = .success(try await question()) } catch { result = .failure(error) }
+        answer.withLock { $0 = result }
+        isAnswered.signal()
+    }
+    isAnswered.wait()
+    return try answer.withLock { $0 }.get()
 }

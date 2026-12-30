@@ -691,6 +691,19 @@ import Testing
         #expect(fixture.drive.names == ["Reel.mov"])
     }
 
+    /// Then there is nothing to stop anymore, only something to clean up.
+    @Test func cancelingAfterTheSwapStillFinishesTheRestore() async throws {
+        let fixture = try await Fixture(); defer { fixture.drive.remove() }
+        let url = try fixture.drive.addEmptiedFile("Reel.mov", "footage")
+        let id = try #require(await fixture.find().files.first?.id)
+        fixture.drive.beforeCheck = { _, path in if path == url.path { withUnsafeCurrentTask { $0?.cancel() } } }
+        await fixture.service.restore([id])
+        let snapshot = try await fixture.settle()
+        #expect(snapshot.files.isEmpty && snapshot.unfinished == nil && fixture.store.state.active == nil)
+        #expect(fixture.summaries.dropFirst() == ["Restored “Reel.mov”."])
+        #expect(try String(contentsOf: url, encoding: .utf8) == "footage")
+    }
+
     /// A copy that stays is named in the history and, when the restore failed, in the list. Canceling isn't a failure.
     @Test(arguments: [false, true]) func saysWhichCopyItHadToLeave(isCanceled: Bool) async throws {
         let fixture = try await Fixture(); defer { fixture.drive.remove() }
