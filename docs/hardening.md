@@ -155,9 +155,11 @@ A fourth review found that two of these fixes were incomplete:
 - A newer version on the NAS was not recognized when it was empty. The restored contents still took the name of a file someone had emptied on purpose. Any other version now keeps it.
 - When a copy had been moved and another file had its old name by then, only that file was reported, not where the copy is. Both are now reported.
 
+A fifth review found one gap left in the second of these. For a file in a folder this app has no permission for, macOS does not say where it is, and the app took that for a deleted one. Such a copy is now reported as well, without its folder. A cleanup during which the synced folder goes missing now waits for it, because macOS cannot be asked about the copy then either.
+
 Found afterwards, in macOS's resource reports about the installed version: comparing or exporting a file kept all of its contents in memory, so a repair or restore needed as much memory as the file is large. Each block is now released before the next one is read.
 
-The tests were checked by removing one safety check at a time. One of 164 removals stays unnoticed. It needs an edit in the middle of a read.
+The tests were checked by removing one safety check at a time. One of 173 removals stays unnoticed. It needs an edit in the middle of a read.
 
 ## Left as is, by policy
 
