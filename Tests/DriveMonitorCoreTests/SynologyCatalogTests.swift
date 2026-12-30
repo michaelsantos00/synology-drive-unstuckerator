@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import SQLite3
+import Synchronization
 import Testing
 @testable import DriveMonitorCore
 
@@ -87,27 +88,32 @@ import Testing
         }
         writer.run("pragma wal_autocheckpoint = 1")
         writer.run("pragma synchronous = off")
-        let writing = Task.detached {
+        let (started, start) = AsyncStream.makeStream(of: Void.self), (stopped, stop) = AsyncStream.makeStream(of: Void.self)
+        let isDone = Mutex(false)
+        // A thread of its own, because other tests can keep Swift's shared ones busy for longer than all the reads take.
+        Thread.detachNewThread {
             var index = 0
-            while !Task.isCancelled {
+            while !isDone.withLock({ $0 }) {
                 // Bursts, with pauses in which a reader can succeed.
                 let end = ContinuousClock.now + .milliseconds(5)
-                while ContinuousClock.now < end {
+                repeat {
                     writer.run("update items set size = size + 1 where name in ('\(parts[index % parts.count])', 'sum')")
                     index += 1
-                }
-                try? await Task.sleep(for: .milliseconds(5))
+                } while ContinuousClock.now < end
+                start.finish()
+                usleep(15_000)
             }
+            stop.finish()
         }
+        for await _ in started {}
         for _ in 0..<12 {
             let (sum, expected) = try drive.catalog.withItems(of: drive.task) { items in
                 (try parts.reduce(0) { try $0 + (items.item(at: $1)?.size ?? 0) }, try items.item(at: "sum")?.size)
             }
-            #expect(sum == expected)
+            #expect(sum == expected && sum > 0)
         }
-        writing.cancel()
-        await writing.value
-        #expect(try drive.record("sum")?.size ?? 0 > 0)
+        isDone.withLock { $0 = true }
+        for await _ in stopped {}
     }
 }
 
