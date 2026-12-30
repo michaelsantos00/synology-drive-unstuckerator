@@ -120,15 +120,15 @@ struct EmptiedFileRestorer: Sendable {
         return record
     }
 
-    /// Whether Synology Drive has another version on record under the file's name. While a restore was interrupted, someone may have saved
-    /// one on the NAS that isn't on this Mac yet.
+    /// Whether Synology Drive has anything else on record under the file's name. While a restore was interrupted, someone may have saved
+    /// another version on the NAS that isn't on this Mac yet. An empty one counts as well: they may have emptied the file on purpose.
     private func hasOtherVersion(_ file: EmptiedFile) throws -> Bool {
         let tasks: [SynologyCatalog.SyncTask]
         // In a folder that nothing syncs anymore, there is nothing it could replace.
         do { tasks = try catalog.tasks() } catch SynologyCatalogError.missing { return false }
         guard let task = tasks.first(where: { $0.isOnDemand && $0.contains(file.path) }) else { return false }
         let item = try catalog.withItems(of: task) { try $0.item(at: task.relativePath(of: file.path)) }
-        return item.map { !$0.isFile || $0.size > 0 && $0.hash != file.hash } ?? false
+        return item.map { $0.hash != file.hash } ?? false
     }
 
     private func undo(_ record: EmptiedFileRestore) async throws -> [EmptiedFileNote] {

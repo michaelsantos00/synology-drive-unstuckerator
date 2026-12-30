@@ -865,7 +865,7 @@ import Testing
         }
         guard case .finished(var notes) = try await fixture.settle() else { return #expect(Bool(false), "It wasn’t finished.") }
         if copyWasEdited { #expect(notes.popLast() == .copyLeftBehind(copy.name)) }
-        if version == .newer || version == .folder {
+        if [.newer, .folder, .empty].contains(version) {
             #expect(LocalFileState.isGone(fixture.url.path))
             guard case .nameTaken(let name)? = notes.popLast() else { return #expect(Bool(false), "It didn’t say where the contents are.") }
             #expect(try String(contentsOf: copy.url.deletingLastPathComponent().appendingPathComponent(name), encoding: .utf8) == fixture.contents)
