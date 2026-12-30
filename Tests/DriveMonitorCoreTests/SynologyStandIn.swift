@@ -54,10 +54,15 @@ final class SynologyStandIn: @unchecked Sendable {
     var beforeSwap: (@Sendable (SynologyStandIn) throws -> Void)?
     /// Runs when anything else is about to be deleted and it asks the same about that: a copy, or the old file.
     var beforeDeletion: (@Sendable (SynologyStandIn, URL) throws -> Void)?
+    /// How long macOS takes to say whether an app has a file open for writing.
+    var answerTime: Duration = .zero
     /// Runs in each pause of a restore.
     var duringPause: (@Sendable (SynologyStandIn) -> Void)?
     private(set) var cleared: [String] = []
     private(set) var paused: Duration = .zero
+    private var answering: Duration = .zero
+    /// Nothing really waits here, so this is the time a restore would have taken so far.
+    var uptime: Duration { lock.withLock { paused + answering } }
 
     init(remotePath: String = "/") throws {
         root = URL(fileURLWithPath: FileManager.default.temporaryDirectory.path).resolvingSymlinksInPath()
@@ -200,6 +205,7 @@ final class SynologyStandIn: @unchecked Sendable {
                 // The real check waits its turn when others are running, and canceling ends that.
                 try Task.checkCancellation()
                 let url = URL(fileURLWithPath: path)
+                lock.withLock { answering += answerTime }
                 if path.hasPrefix(folder.path + "/"), !path.contains(".__requeued-") { try beforeSwap?(self) } else { try beforeDeletion?(self, url) }
                 guard FileManager.default.fileExists(atPath: path) else { throw MonitoringError.blocked(reason: "The open-file check reported an error.") }
                 return isOpenInAnApp(url)
@@ -234,7 +240,8 @@ final class SynologyStandIn: @unchecked Sendable {
                 duringPause?(self)
                 await Task.yield()
             },
-            now: { [self] in lock.withLock { clock } })
+            now: { [self] in lock.withLock { clock } },
+            uptime: { [self] in uptime })
     }
 
     private func evaluate(_ path: String) throws -> EvaluationParseResult {

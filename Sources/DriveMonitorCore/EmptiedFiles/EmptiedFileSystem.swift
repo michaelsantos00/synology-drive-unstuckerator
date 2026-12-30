@@ -15,6 +15,8 @@ public struct EmptiedFileSystem: Sendable {
     public var mountedFolders: @Sendable (_ share: String) -> [String]
     public var pause: @Sendable (Duration) async throws -> Void
     public var now: @Sendable () -> Date
+    /// Time that only passes while the Mac is awake. Only the difference between two values means something.
+    public var uptime: @Sendable () -> Duration
 
     public init(
         evaluate: @escaping @Sendable (String) async throws -> EvaluationParseResult,
@@ -25,7 +27,8 @@ public struct EmptiedFileSystem: Sendable {
         freeSpace: @escaping @Sendable (URL) throws -> Int64,
         mountedFolders: @escaping @Sendable (String) -> [String],
         pause: @escaping @Sendable (Duration) async throws -> Void,
-        now: @escaping @Sendable () -> Date
+        now: @escaping @Sendable () -> Date,
+        uptime: @escaping @Sendable () -> Duration
     ) {
         self.evaluate = evaluate
         self.isOpenForWriting = isOpenForWriting
@@ -36,6 +39,7 @@ public struct EmptiedFileSystem: Sendable {
         self.mountedFolders = mountedFolders
         self.pause = pause
         self.now = now
+        self.uptime = uptime
     }
 
     public static func live() -> EmptiedFileSystem {
@@ -57,7 +61,8 @@ public struct EmptiedFileSystem: Sendable {
             },
             mountedFolders: { MountedShares.folders(named: $0) },
             pause: { try await Task.sleep(for: $0) },
-            now: { Date() })
+            now: { Date() },
+            uptime: { [start = SuspendingClock.now] in start.duration(to: .now) })
     }
 }
 

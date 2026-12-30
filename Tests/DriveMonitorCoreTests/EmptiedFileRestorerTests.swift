@@ -240,15 +240,22 @@ import Testing
         #expect(questions.withLock { $0 } == 4 && fixture.drive.cleared.count == 1)
     }
 
-    @Test func stopsWhenMacOSNeverTellsWhetherAnAppIsWriting() async throws {
+    /// It asks for half an hour, no matter whether the answer fails at once or only after its own time limit.
+    @Test(arguments: [0, 30]) func stopsWhenMacOSNeverTellsWhetherAnAppIsWriting(secondsPerAnswer: Int) async throws {
         let fixture = try Fixture(); defer { fixture.drive.remove() }
-        let file = try fixture.file()
-        fixture.drive.beforeSwap = { _ in throw MonitoringError.blocked(reason: "No answer") }
+        let file = try fixture.file(), asked = Mutex<[Duration]>([])
+        fixture.drive.answerTime = .seconds(secondsPerAnswer)
+        fixture.drive.beforeSwap = { drive in
+            asked.withLock { $0.append(drive.uptime) }
+            throw MonitoringError.blocked(reason: "No answer")
+        }
         await #expect(throws: EmptiedFileError.timedOut("macOS couldn’t tell whether an app has the file open. A shared folder that doesn’t respond can cause this.")) {
             try await fixture.restore(file)
         }
         try fixture.expectUntouched(file)
-        #expect(fixture.drive.paused >= .seconds(600) && fixture.drive.cleared.count == 1)
+        let times = asked.withLock { $0 }, first = try #require(times.first), last = try #require(times.last)
+        #expect(last - first >= .seconds(1800) && last - first < .seconds(1860))
+        #expect(fixture.drive.cleared.count == 1)
     }
 
     /// An app can open the file, or someone can save another version, while the restore waits for an answer.

@@ -382,10 +382,12 @@ struct EmptiedFileRestorer: Sendable {
         if system.isOnlineOnly(url) { throw EmptiedFileError.timedOut("Synology Drive didn’t send the file back.") }
     }
 
-    /// Tries again, for about ten minutes, when macOS or Synology Drive is only too busy to answer. One slow answer mustn't undo an upload
-    /// that took hours. `work` has to ask everything anew each time, because the file can change during a wait.
+    /// Tries again, for half an hour, when macOS or Synology Drive is only too busy to answer. One slow answer mustn't undo an upload that
+    /// took hours. `work` has to ask everything anew each time, because the file can change during a wait.
     private func patiently<T>(_ work: () async throws -> T) async throws -> T {
-        for _ in 0..<Self.checks(in: 600) {
+        // Counting checks, as the other limits do, would be far off here: one answer alone can take half a minute.
+        let end = system.uptime() + .seconds(1800)
+        while system.uptime() < end {
             do { return try await work() } catch where error is MonitoringError || error as? SynologyCatalogError == .busy {
                 try await system.pause(Self.checkInterval)
             }
