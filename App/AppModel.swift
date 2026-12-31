@@ -224,10 +224,12 @@ public final class AppModel {
     /// Whether the saved folders are known. Until then, having none says nothing.
     @ObservationIgnored private var foldersLoaded = false
 
-    /// Closing Welcome without choosing a folder, with Not Now or otherwise, means it shouldn't open by itself again. While a chosen
-    /// folder is being saved, or next to an error, closing it is no such decision.
+    /// Whether a folder was chosen in this session. While none is watched, it's being saved, or it couldn't be used or saved.
+    @ObservationIgnored private var choseFolder = false
+
+    /// Closing Welcome without choosing a folder, with Not Now or otherwise, means it shouldn't open by itself again.
     public func welcomeClosed() {
-        guard needsRootConfirmation, foldersLoaded, !savingConfiguration, lastErrorText == nil, !isQuitting else { return }
+        guard needsRootConfirmation, foldersLoaded, !choseFolder, !isQuitting else { return }
         callbacks.saveWelcomeDismissed?(true)
     }
 
@@ -591,6 +593,7 @@ public final class AppModel {
 
     public func addRoot(_ url: URL) {
         guard !savingConfiguration, !savingAutomaticSetting, !changingMonitoring else { return }
+        choseFolder = true
         callbacks.saveWelcomeDismissed?(false) // takes back an earlier Not Now, even if this folder can't be used or saved
         guard let canonical = validatedFolder(url) else { return }
         for existing in watchedRoots {
