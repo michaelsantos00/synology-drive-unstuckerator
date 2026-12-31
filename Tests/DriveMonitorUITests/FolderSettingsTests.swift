@@ -156,6 +156,105 @@ import DriveMonitorCore
         #expect(model.isPaused && model.lastErrorText != nil)
     }
 
+    @Test(arguments: [SavedPart.repairs, .files, .folders]) func aFolderAddedAfterAFailedLaunchJoinsTheSavedOnes(_ part: SavedPart) async throws {
+        let fixture = try FolderFixture(); defer { fixture.remove() }
+        let saved = [fixture.root("Media", automatic: true), fixture.root("Other")]
+        let repository = try FindingRepository(inMemory: true)
+        try await repository.replaceRoots(saved)
+        let launch = FailingLaunch(part)
+        let model = launch.model(callbacks(repository))
+        let added = fixture.url.appendingPathComponent("MediaExtra")
+        model.addRoot(added)
+        #expect(!model.savingConfiguration) // nothing is loaded yet
+        await model.restoreSavedMonitoring()
+        #expect(model.needsRootConfirmation && model.watchedRoots.isEmpty)
+        #expect(model.lastErrorText?.contains("saved folders") == true)
+
+        model.addRoot(added)
+        try await settle(model)
+        #expect(try await repository.roots() == saved) // still unreadable, so nothing may be saved
+        #expect(model.needsRootConfirmation && !model.isRestoring && model.lastErrorText?.contains("nothing was changed") == true)
+
+        launch.unreadable = nil
+        model.addRoot(added)
+        #expect(model.isRestoring && model.savingConfiguration)
+        try await settle(model)
+        let stored = try await repository.roots()
+        #expect(stored.count == 3 && saved.allSatisfy(stored.contains))
+        #expect(Set(model.watchedRoots.map(\.id)) == Set(stored.map(\.id)))
+        #expect(model.watchedRoots.first { $0.id == model.editingRootID }?.path == added.path)
+        #expect(launch.started.map(\.paused) == [false] && launch.started.last?.roots.count == 3)
+        #expect(model.automaticRequeueEnabled && model.monitoringEnabled && model.lastErrorText == nil)
+        // A repair that runs by now would look interrupted, and what is loaded late is history, not news.
+        #expect(launch.repairsRestored == 1 && launch.loadedAsNews == 0)
+    }
+
+    @Test(arguments: ["Other", "Media/Nested", ""]) func choosingASavedFolderAfterAFailedLaunchBringsThemBack(_ choice: String) async throws {
+        let fixture = try FolderFixture(); defer { fixture.remove() }
+        let saved = [fixture.root("Media", automatic: true), fixture.root("Other")]
+        try FileManager.default.createDirectory(at: fixture.url.appendingPathComponent("Media/Nested"), withIntermediateDirectories: true)
+        let repository = try FindingRepository(inMemory: true)
+        try await repository.replaceRoots(saved)
+        let launch = FailingLaunch(.files); launch.paused = true
+        launch.foldersCanBeSaved = false // Nothing changes, so nothing needs to be saved.
+        let model = launch.model(callbacks(repository))
+        await model.restoreSavedMonitoring()
+        launch.unreadable = nil
+        model.addRoot(choice.isEmpty ? fixture.url : fixture.url.appendingPathComponent(choice))
+        try await settle(model)
+        #expect(try await repository.roots() == saved)
+        #expect(model.watchedRoots == saved && !model.needsRootConfirmation && model.lastErrorText == nil)
+        #expect(launch.started.map(\.paused) == [true] && launch.started.last?.roots == saved)
+        #expect(launch.paused && model.isPaused && !model.monitoringEnabled) // paused before, and still
+    }
+
+    @Test func savedFoldersStayWhenAFolderAddedAfterAFailedLaunchCannotBeSaved() async throws {
+        let fixture = try FolderFixture(); defer { fixture.remove() }
+        let saved = [fixture.root("Media", automatic: true), fixture.root("Other")]
+        let repository = try FindingRepository(inMemory: true)
+        try await repository.replaceRoots(saved)
+        let launch = FailingLaunch(.files); launch.foldersCanBeSaved = false
+        let model = launch.model(callbacks(repository))
+        await model.restoreSavedMonitoring()
+        launch.unreadable = nil
+        let added = fixture.url.appendingPathComponent("MediaExtra")
+        model.addRoot(added)
+        try await settle(model)
+        #expect(model.watchedRoots == saved && !model.needsRootConfirmation)
+        #expect(model.isPaused && model.lastErrorText != nil && launch.started.isEmpty)
+        launch.foldersCanBeSaved = true
+        model.addRoot(added)
+        try await settle(model)
+        let stored = try await repository.roots()
+        #expect(stored.count == 3 && saved.allSatisfy(stored.contains))
+    }
+
+    @Test func theFirstFolderEverAddedAfterAFailedLaunchIsWatched() async throws {
+        let fixture = try FolderFixture(); defer { fixture.remove() }
+        let repository = try FindingRepository(inMemory: true)
+        let launch = FailingLaunch(.folders)
+        let model = launch.model(callbacks(repository))
+        await model.restoreSavedMonitoring()
+        launch.unreadable = nil
+        model.addRoot(fixture.url.appendingPathComponent("Media"))
+        try await settle(model)
+        #expect(try await repository.roots().map(\.displayName) == ["Media"])
+        #expect(launch.started.map(\.paused) == [false] && model.monitoringEnabled && !model.needsRootConfirmation)
+    }
+
+    @Test func unreadableHistoryDoesNotKeepFoldersFromBeingWatched() async throws {
+        let fixture = try FolderFixture(); defer { fixture.remove() }
+        let saved = [fixture.root("Media", automatic: true), fixture.root("Other")]
+        let repository = try FindingRepository(inMemory: true)
+        try await repository.replaceRoots(saved)
+        let launch = FailingLaunch(.history)
+        let model = launch.model(callbacks(repository))
+        await model.restoreSavedMonitoring()
+        #expect(model.watchedRoots == saved && launch.started.map(\.paused) == [false])
+        #expect(model.monitoringEnabled && !model.isPaused && model.lastScanDate != nil)
+        #expect(model.recentActivity.filter { $0.summary == "Earlier activity could not be loaded." }.count == 1)
+    }
+
     @Test func duplicateNestedAncestorAndAliasFoldersAreRejected() async throws {
         let fixture = try FolderFixture(); defer { fixture.remove() }
         let original = fixture.root("Media")
@@ -333,6 +432,43 @@ import DriveMonitorCore
             try await Task.sleep(for: .milliseconds(5))
         }
         Issue.record("Settings operation did not complete.")
+    }
+}
+
+enum SavedPart { case repairs, files, history, folders }
+
+/// A launch at which one saved part can't be read until the test says so, and what the app did about it.
+@MainActor private final class FailingLaunch {
+    var unreadable: SavedPart?
+    var foldersCanBeSaved = true
+    var paused = false
+    private(set) var repairsRestored = 0
+    private(set) var loadedAsNews = 0
+    private(set) var started: [(roots: [WatchedRootSnapshot], paused: Bool)] = []
+    private weak var model: AppModel?
+    init(_ unreadable: SavedPart) { self.unreadable = unreadable }
+
+    func model(_ base: MonitorCallbacks) -> AppModel {
+        func read(_ part: SavedPart) throws { if unreadable == part { throw CocoaError(.fileReadCorruptFile) } }
+        var cb = base
+        cb.restoreOperations = { try read(.repairs); self.repairsRestored += 1 }
+        cb.loadFindings = {
+            try read(.files)
+            if self.model?.isRestoring != true { self.loadedAsNews += 1 }
+            return try await base.loadFindings?() ?? []
+        }
+        cb.loadEvents = { try read(.history); return [] }
+        cb.loadRoots = { try read(.folders); return try await base.loadRoots?() ?? [] }
+        cb.saveRoots = {
+            guard self.foldersCanBeSaved else { throw CocoaError(.fileWriteOutOfSpace) }
+            try await base.saveRoots?($0)
+        }
+        cb.startPaused = { self.started.append(($0, $1)) }
+        cb.loadMonitoringPaused = { self.paused }
+        cb.saveMonitoringPaused = { self.paused = $0 }
+        let model = AppModel(callbacks: cb); model.desktopNotificationsEnabled = false
+        self.model = model
+        return model
     }
 }
 
