@@ -761,7 +761,7 @@ private final class TestClock: @unchecked Sendable {
 
     @Test func scheduledScansReuseAnUploadedResultUntilItExpires() async throws {
         let directory = try TestDirectory(); defer { directory.remove() }
-        _ = try directory.file("healthy.mp4", modified: Date().addingTimeInterval(-3600))
+        let file = try directory.file("healthy.mp4", modified: Date().addingTimeInterval(-3600))
         let fixture = try EngineFixture(directory: directory)
         try await fixture.start()
         try await fixture.engine.reconcile()
@@ -769,9 +769,11 @@ private final class TestClock: @unchecked Sendable {
         #expect(await fixture.runner.paths.count == 1)
         try await fixture.engine.scanNow() // the user asking always checks again
         #expect(await fixture.runner.paths.count == 2)
+        _ = try await fixture.engine.handle(path: file.path) // and so does a change to the file
+        #expect(await fixture.runner.paths.count == 3)
         fixture.clock.advance(MonitoringEngine.uploadedCacheLifetime + 1)
         try await fixture.engine.reconcile()
-        #expect(await fixture.runner.paths.count == 3)
+        #expect(await fixture.runner.paths.count == 4)
         await fixture.engine.stop()
     }
 
@@ -836,6 +838,19 @@ private final class TestClock: @unchecked Sendable {
         #expect(try await fixture.repository.finding(id: earlier.id)?.disposition == .sourceChanged)
         #expect(try await fixture.repository.finding(id: current.id)?.disposition == .resolved)
         #expect(await fixture.runner.paths.isEmpty)
+        await fixture.engine.stop()
+    }
+
+    @Test func aScanIgnoresRowsFromBeforeItsFolderWasAddedAgain() async throws {
+        let directory = try TestDirectory(); defer { directory.remove() }
+        let file = try directory.file("episode.mp4", modified: Date().addingTimeInterval(-3600))
+        let fixture = try EngineFixture(directory: directory)
+        var earlier = try trackedRow(file, root: fixture.root, disposition: .resolved, confirmations: 2)
+        earlier.rootIdentifier = UUID()
+        try await fixture.start()
+        try await fixture.repository.upsert(earlier)
+        try await fixture.engine.reconcile()
+        #expect(await fixture.runner.paths == [file.path])
         await fixture.engine.stop()
     }
 

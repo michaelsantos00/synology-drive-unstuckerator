@@ -86,6 +86,8 @@ public struct FindingSnapshot: Equatable, Sendable, Codable, Identifiable {
         var other = other
         other.lastCheckedAt = lastCheckedAt
         other.rawDiagnostic = rawDiagnostic
+        // Two checks confirm a failure. Finding it again after that says nothing new.
+        if confirmationCount >= 2 { other.lastConfirmedAt = lastConfirmedAt }
         return self == other
     }
 }

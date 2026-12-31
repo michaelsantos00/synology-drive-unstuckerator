@@ -159,7 +159,7 @@ A fifth review found one gap left in the second of these. For a file in a folder
 
 Found afterwards, in macOS's resource reports about the installed version: comparing or exporting a file kept all of its contents in memory, so a repair or restore needed as much memory as the file is large. Each block is now released before the next one is read.
 
-Also from those reports: the app could write more to disk than the 2 GB a day macOS considers normal. Every scheduled scan wrote and removed a lock file for each recent file, thousands of them every five minutes, and saved every row it had only checked again. Both now happen only when there is something to do or to say.
+Also from those reports: the app could write more to disk than the 2 GB a day macOS considers normal. Every scheduled scan wrote and removed a lock file for each recent file, thousands of them every five minutes, and saved every row it had only checked again. A scan now takes the lock only for a file that needs a check, and saves a row whose result is the same once an hour.
 
 In first use, a restore failed at its last step after the upload, because the question whether an app has the file open got no answer within five seconds while the NAS was busy. The app now waits longer for that answer and asks again for up to half an hour, and does the same when Synology Drive's records are busy.
 
