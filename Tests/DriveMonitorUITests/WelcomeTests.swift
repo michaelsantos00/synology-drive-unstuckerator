@@ -4,66 +4,123 @@ import DriveMonitorCore
 @testable import DriveMonitorUI
 
 @Suite @MainActor struct WelcomeTests {
-    private final class Record {
+    /// What stays between launches, and what the test looks at.
+    @MainActor private final class Mac {
+        var folders: [WatchedRootSnapshot] = []
+        var usesGitSync = false
+        var foldersCanBeLoaded = true
+        var foldersCanBeSaved = true
+        var dismissed = false
         var opened: [AppWindowID] = []
-        var dismissals = 0
+
+        /// The app before it has loaded anything.
+        func start() -> AppModel {
+            opened = []
+            var callbacks = MonitorCallbacks()
+            callbacks.loadRoots = {
+                guard self.foldersCanBeLoaded else { throw CocoaError(.fileReadCorruptFile) }
+                return self.folders
+            }
+            callbacks.saveRoots = { folders in
+                guard self.foldersCanBeSaved else { throw CocoaError(.fileWriteOutOfSpace) }
+                self.folders = folders
+            }
+            callbacks.start = { _ in }
+            callbacks.loadGitRecovery = {
+                GitSyncRecoverySnapshot(settings: GitSyncRecoverySettings(isEnabled: self.usesGitSync,
+                    roots: self.usesGitSync ? ["/Volumes/Examples/Code"] : []), isWatching: self.usesGitSync)
+            }
+            callbacks.loadWelcomeDismissed = { self.dismissed }
+            callbacks.saveWelcomeDismissed = { self.dismissed = $0 }
+            let model = AppModel(callbacks: callbacks); model.desktopNotificationsEnabled = false
+            model.windowPresenter = { self.opened.append($0) }
+            return model
+        }
+
+        @discardableResult func launch() async -> AppModel {
+            let model = start()
+            await model.restoreSavedMonitoring()
+            return model
+        }
     }
 
-    private func launch(watching: Bool = false, gitSync: Bool = false, dismissed: Bool = false,
-                        fails: Bool = false) async -> (model: AppModel, record: Record) {
-        let record = Record()
-        let root = WatchedRootSnapshot(id: UUID(), path: "/fixture", displayName: "Fixture", enabled: true, extensions: ["mp4"],
-            ignorePatterns: [], minimumStableAge: 300, automaticRequeueEnabled: false)
-        var callbacks = MonitorCallbacks()
-        callbacks.loadRoots = {
-            if fails { throw CocoaError(.fileReadCorruptFile) }
-            return watching ? [root] : []
-        }
-        callbacks.start = { _ in }
-        callbacks.loadGitRecovery = {
-            GitSyncRecoverySnapshot(settings: GitSyncRecoverySettings(isEnabled: gitSync, roots: gitSync ? ["/Volumes/Examples/Code"] : []),
-                                    isWatching: gitSync)
-        }
-        callbacks.loadWelcomeDismissed = { dismissed }
-        callbacks.saveWelcomeDismissed = { record.dismissals += 1 }
-        let model = AppModel(callbacks: callbacks); model.desktopNotificationsEnabled = false
-        model.windowPresenter = { record.opened.append($0) }
-        await model.restoreSavedMonitoring()
-        return (model, record)
-    }
+    private static let folder = WatchedRootSnapshot(id: UUID(), path: "/fixture", displayName: "Fixture", enabled: true,
+        extensions: ["mp4"], ignorePatterns: [], minimumStableAge: 300, automaticRequeueEnabled: false)
 
     @Test func opensAtLaunchUntilSomethingIsSetUpOrItWasClosed() async {
-        #expect(await launch().record.opened == [.welcome])
-        #expect(await launch(watching: true).record.opened.isEmpty)
-        #expect(await launch(gitSync: true).record.opened.isEmpty)
-        #expect(await launch(dismissed: true).record.opened.isEmpty)
+        let unused = Mac()
+        let model = await unused.launch()
+        #expect(unused.opened == [.welcome])
+        model.welcomeClosed()
+        await unused.launch()
+        #expect(unused.opened.isEmpty)
+
+        let watching = Mac(); watching.folders = [Self.folder]
+        await watching.launch()
+        #expect(watching.opened.isEmpty)
+        let gitSync = Mac(); gitSync.usesGitSync = true
+        await gitSync.launch()
+        #expect(gitSync.opened.isEmpty)
     }
 
     @Test func opensAtLaunchWhenTheSavedFoldersCannotBeLoaded() async {
-        let (model, record) = await launch(gitSync: true, dismissed: true, fails: true)
-        #expect(record.opened == [.welcome])
+        let mac = Mac(); mac.usesGitSync = true; mac.dismissed = true; mac.foldersCanBeLoaded = false
+        let model = await mac.launch()
+        #expect(mac.opened == [.welcome])
         #expect(model.lastErrorText != nil)
     }
 
     @Test func openingTheAppAgainShowsItWhileNothingIsSetUp() async {
-        let unused = await launch(dismissed: true)
-        unused.model.handleReopen()
-        #expect(unused.record.opened == [.welcome])
-        let gitSync = await launch(gitSync: true)
-        gitSync.model.handleReopen()
-        #expect(gitSync.record.opened == [.activity])
+        let unused = Mac(); unused.dismissed = true
+        await unused.launch().handleReopen()
+        #expect(unused.opened == [.welcome])
+        let gitSync = Mac(); gitSync.usesGitSync = true
+        await gitSync.launch().handleReopen()
+        #expect(gitSync.opened == [.activity])
     }
 
-    @Test func closingItIsRememberedUnlessAFolderIsWatchedOrTheAppQuits() async {
-        let closed = await launch()
-        closed.model.welcomeClosed()
-        #expect(closed.record.dismissals == 1)
-        let watching = await launch(watching: true)
-        watching.model.welcomeClosed()
-        #expect(watching.record.dismissals == 0)
-        let quitting = await launch()
-        quitting.model.isQuitting = true
-        quitting.model.welcomeClosed()
-        #expect(quitting.record.dismissals == 0)
+    @Test func closingItCountsOnlyAsADecisionAgainstSettingUp() async throws {
+        let quitting = Mac()
+        let quit = await quitting.launch()
+        quit.isQuitting = true
+        quit.welcomeClosed()
+        #expect(!quitting.dismissed)
+
+        let starting = Mac()
+        starting.start().welcomeClosed()
+        #expect(!starting.dismissed)
+
+        let unreadable = Mac(); unreadable.foldersCanBeLoaded = false
+        let failed = await unreadable.launch()
+        failed.dismissError()
+        failed.welcomeClosed()
+        #expect(!unreadable.dismissed)
+    }
+
+    @Test func choosingAFolderTakesBackAnEarlierDecision() async throws {
+        let folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("welcome-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let mac = Mac(); mac.dismissed = true; mac.foldersCanBeSaved = false
+        let model = await mac.launch()
+        model.addRoot(folder)
+        #expect(model.savingConfiguration)
+        model.welcomeClosed()
+        #expect(!mac.dismissed) // closed while the folder is being saved
+        while model.savingConfiguration { await Task.yield() }
+        #expect(model.lastErrorText != nil)
+        model.welcomeClosed()
+        #expect(!mac.dismissed) // closed beside the error
+        await mac.launch()
+        #expect(mac.opened == [.welcome])
+
+        mac.foldersCanBeSaved = true
+        let retried = await mac.launch()
+        retried.addRoot(folder)
+        while retried.savingConfiguration { await Task.yield() }
+        retried.welcomeClosed()
+        #expect(!mac.dismissed && mac.folders.map(\.path) == [folder.path])
+        await mac.launch()
+        #expect(mac.opened.isEmpty)
     }
 }

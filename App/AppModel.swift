@@ -53,7 +53,7 @@ public struct MonitorCallbacks {
     public var setEmptiedFilesIgnored: ((Bool, [String]) async throws -> Void)?
     /// Whether Welcome was closed before, which keeps it closed at launch.
     public var loadWelcomeDismissed: (() -> Bool)?
-    public var saveWelcomeDismissed: (() -> Void)?
+    public var saveWelcomeDismissed: ((Bool) -> Void)?
     public init() {}
 }
 
@@ -221,9 +221,14 @@ public final class AppModel {
     /// Quitting closes Welcome too, but isn't an answer to it.
     @ObservationIgnored public var isQuitting = false
 
-    /// Closing Welcome without choosing a folder, with Not Now or otherwise, means it shouldn't open by itself again.
+    /// Whether the saved folders are known. Until then, having none says nothing.
+    @ObservationIgnored private var foldersLoaded = false
+
+    /// Closing Welcome without choosing a folder, with Not Now or otherwise, means it shouldn't open by itself again. While a chosen
+    /// folder is being saved, or next to an error, closing it is no such decision.
     public func welcomeClosed() {
-        if needsRootConfirmation, !isQuitting { callbacks.saveWelcomeDismissed?() }
+        guard needsRootConfirmation, foldersLoaded, !savingConfiguration, lastErrorText == nil, !isQuitting else { return }
+        callbacks.saveWelcomeDismissed?(true)
     }
 
     public func dismissError() { lastErrorText = nil }
@@ -463,6 +468,7 @@ public final class AppModel {
             if let events = try await callbacks.loadEvents?() { applyEventUpdate(events) }
             await refreshRecovery()
             let roots = try await loadRoots()
+            foldersLoaded = true
             guard !roots.isEmpty else {
                 needsRootConfirmation = true
                 return
@@ -585,6 +591,7 @@ public final class AppModel {
 
     public func addRoot(_ url: URL) {
         guard !savingConfiguration, !savingAutomaticSetting, !changingMonitoring else { return }
+        callbacks.saveWelcomeDismissed?(false) // takes back an earlier Not Now, even if this folder can't be used or saved
         guard let canonical = validatedFolder(url) else { return }
         for existing in watchedRoots {
             let path = URL(fileURLWithPath: existing.path).standardizedFileURL.resolvingSymlinksInPath().path

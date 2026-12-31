@@ -162,7 +162,7 @@ public final class MonitorSession {
         callbacks.loadMonitoringPaused = { UserDefaults.standard.bool(forKey: "monitoringPaused") }
         callbacks.saveMonitoringPaused = { UserDefaults.standard.set($0, forKey: "monitoringPaused") }
         callbacks.loadWelcomeDismissed = { UserDefaults.standard.bool(forKey: "welcomeDismissed") }
-        callbacks.saveWelcomeDismissed = { UserDefaults.standard.set(true, forKey: "welcomeDismissed") }
+        callbacks.saveWelcomeDismissed = { UserDefaults.standard.set($0, forKey: "welcomeDismissed") }
         let permissions = try? AutomaticPermissionStore(root: env.operations.root.deletingLastPathComponent())
         callbacks.loadAutomaticRevocation = {
             guard let permissions else { return true }
