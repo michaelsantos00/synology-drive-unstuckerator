@@ -499,6 +499,8 @@ import Darwin
         guard case .blocked(let reason) = decision else { Issue.record("Expected blocked local availability"); return }
         #expect(!reason.isEmpty)
         #expect(try await fixture.repository.findings(matching: .actionable).isEmpty)
+        // The second check found nothing new to tell.
+        #expect(try await fixture.repository.events(limit: 20).filter { $0.kind == .requeueBlocked }.count == 1)
         await fixture.engine.stop()
     }
 
@@ -661,11 +663,15 @@ private actor FixtureRunner: CommandRunning {
     var failure: Failure?
     private(set) var paths: [String] = []
     init(failure: Failure?) { self.failure = failure }
+    private var duringCommand: (@Sendable () async throws -> Void)?
     func setFailure(_ failure: Failure?) { self.failure = failure }
+    /// What happens while the next command is still running.
+    func duringNextCommand(_ work: @escaping @Sendable () async throws -> Void) { duringCommand = work }
     func run(executable: URL, arguments: [String]) async throws -> CommandResult {
         #expect(executable.path == "/usr/bin/fileproviderctl")
         #expect(arguments.count == 2 && arguments[0] == "evaluate")
         paths.append(arguments[1])
+        if let work = duringCommand { duringCommand = nil; try await work() }
         if failure == .throwsError { throw MonitoringError.blocked(reason: "Fixture command failure.") }
         return CommandResult(exitCode: failure == .nonzero ? 1 : 0,
             standardOutput: failure == .incompatible ? "unrecognized" : (failure == .empty ? "" : Self.uploaded), standardError: "")
@@ -996,6 +1002,45 @@ private final class TestClock: @unchecked Sendable {
             try await fixture.repository.remove(id: confirmed.id)
         }
         #expect(!(try await fixture.repository.events(limit: 20)).contains { $0.kind == .compatibility })
+        await fixture.engine.stop()
+    }
+
+    /// A check can take a minute. An Ignore or Mark Resolved clicked meanwhile stays, even if the answer can't be read.
+    @Test(arguments: [true, false]) func aDecisionMadeDuringACheckStays(confirmed: Bool) async throws {
+        let directory = try TestDirectory(); defer { directory.remove() }
+        let fixture = try EngineFixture(directory: directory, failure: confirmed ? .incompatible : .throwsError)
+        let repository = fixture.repository
+        try await fixture.start()
+        for decision in [FindingDisposition.ignored, .resolved] {
+            let file = try directory.file(decision.rawValue + ".mp4", modified: Date().addingTimeInterval(-3600))
+            let row = try confirmedRow(file, root: fixture.root, disposition: confirmed ? .actionable : .observing)
+            try await repository.upsert(row)
+            await fixture.runner.duringNextCommand {
+                var decided = row; decided.disposition = decision
+                try await repository.upsert(decided)
+            }
+            _ = try await fixture.engine.handle(path: file.path)
+            #expect(await fixture.runner.paths.last == file.path)
+            #expect(try await repository.finding(id: row.id)?.disposition == decision)
+        }
+        await fixture.engine.stop()
+    }
+
+    @Test func anUnreadableAnswerAboutAGrownFileKeepsItsNewVersion() async throws {
+        let directory = try TestDirectory(); defer { directory.remove() }
+        let file = try directory.file("episode.mp4")
+        let fixture = try EngineFixture(directory: directory, failure: .incompatible, minimumStableAge: 300)
+        try await fixture.start()
+        _ = try await fixture.engine.evaluateFile(file) // too new to ask about; the row has the first size
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("more exported frames".utf8)); try handle.close()
+        try FileManager.default.setAttributes([.modificationDate: fixture.clock.date()], ofItemAtPath: file.path)
+        fixture.clock.advance(301)
+        _ = try await fixture.engine.evaluateFile(file)
+        let rows = try await fixture.repository.findings(matching: nil)
+        #expect(rows.map(\.fileSize) == [try FileIntegrity.sourceVersion(file).fileSize])
+        #expect(rows.map(\.disposition) == [.compatibilityBlocked])
         await fixture.engine.stop()
     }
 

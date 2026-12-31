@@ -553,7 +553,10 @@ public actor MonitoringEngine {
                 finding.lastConfirmedAt = nil
                 if !locallyClosed && finding.disposition != .existingNeedsReview { finding.disposition = .observing }
                 try await save(finding)
-                try await record(.requeueBlocked, findingID: finding.id, summary: "Failure confirmation blocked.", details: finding.eligibilityBlockReason)
+                // Logged once, not on every scan.
+                if existing?.disposition != finding.disposition || existing?.eligibilityBlockReason != finding.eligibilityBlockReason {
+                    try await record(.requeueBlocked, findingID: finding.id, summary: "Failure confirmation blocked.", details: finding.eligibilityBlockReason)
+                }
                 return .blocked(reason: finding.eligibilityBlockReason!)
             }
             let priorObservation = existing.flatMap { metadata.observation(from: $0) }
@@ -686,13 +689,16 @@ public actor MonitoringEngine {
         return .rejected(reason: "The file is no longer at this path.")
     }
 
+    /// Re-reads the row so an Ignore or Resolve made while the command ran is not overwritten.
     private func block(path: String, root: WatchedRootSnapshot, metadata: FileMetadata?, previous: FindingSnapshot?, reason: String, raw: String?) async throws -> MonitoringDecision {
+        let decided = try await store.findings(at: path).first { $0.id == previous?.id && Self.isClosed($0.disposition) }
+        let previous = decided ?? previous
         var finding = previous ?? metadata?.finding(root: root, at: now()) ?? FindingSnapshot(
             id: UUID(), canonicalPath: path, filename: URL(fileURLWithPath: path).lastPathComponent,
             rootIdentifier: root.id, fileSize: 0, modificationDate: .distantPast, firstDetectedAt: now(),
             lastCheckedAt: now(), providerState: "Source metadata unavailable", confirmationCount: 0,
             attemptCount: 0, disposition: .compatibilityBlocked)
-        if ![.ignored, .resolved, .requeueSucceeded].contains(finding.disposition) { finding.disposition = .compatibilityBlocked }
+        if !Self.isClosed(finding.disposition) { finding.disposition = .compatibilityBlocked }
         finding.lastCheckedAt = now()
         finding.providerState = "Verification blocked"
         finding.eligibilityBlockReason = reason.isEmpty ? "Provider output cannot be interpreted safely." : reason
