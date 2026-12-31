@@ -10,6 +10,8 @@ public struct WelcomeView: View {
     public init(model: AppModel) { self.model = model }
 
     private var configured: Bool { !model.needsRootConfirmation && !model.watchedRoots.isEmpty }
+    /// Folders can be set up without being watched: they came back paused, or watching them couldn't start.
+    private var paused: Bool { configured && model.isPaused && !model.savingConfiguration }
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -34,8 +36,8 @@ public struct WelcomeView: View {
         }
         .frame(width: 540)
         .fixedSize(horizontal: false, vertical: true)
-        .onChange(of: configured) { _, done in
-            if done { AccessibilityNotification.Announcement("Watching \(model.watchedFolderSummary).").post() }
+        .onChange(of: configured && !model.savingConfiguration) { _, done in
+            if done { AccessibilityNotification.Announcement(paused ? "Monitoring is paused." : "Watching \(model.watchedFolderSummary).").post() }
         }
         .onDisappear { model.welcomeClosed() }
     }
@@ -53,9 +55,17 @@ public struct WelcomeView: View {
 
     @ViewBuilder private var footer: some View {
         VStack(spacing: 12) {
+            if let error = model.lastErrorText, !configured || paused {
+                NoticeView(symbol: "exclamationmark.octagon.fill", tint: .red, text: error, lineLimit: 5)
+            }
             if configured {
-                NoticeView(symbol: "checkmark.circle.fill", tint: .green,
-                           text: "Watching \(model.watchedFolderSummary). Video files are checked by default; change file types in Settings → Folders.")
+                if paused {
+                    NoticeView(symbol: "pause.circle.fill", tint: .orange,
+                               text: "Your folders are set up, but monitoring is paused. To start it, choose Resume Monitoring in the menu bar menu.")
+                } else {
+                    NoticeView(symbol: "checkmark.circle.fill", tint: .green,
+                               text: "Watching \(model.watchedFolderSummary). Video files are checked by default; change file types in Settings → Folders.")
+                }
                 // A monitor's main signal is a stuck file; offer the alert here instead of only in Settings.
                 Toggle("Notify me when a file needs attention",
                        isOn: Binding(get: { model.desktopNotificationsEnabled }, set: { model.setNotificationsEnabled($0) }))
@@ -71,9 +81,6 @@ public struct WelcomeView: View {
                         .keyboardShortcut(.defaultAction)
                 }
             } else {
-                if let error = model.lastErrorText {
-                    NoticeView(symbol: "exclamationmark.octagon.fill", tint: .red, text: error, lineLimit: 5)
-                }
                 HStack {
                     Button("Not Now") { dismissWindow(id: AppWindowID.welcome.rawValue) }
                         .keyboardShortcut(.cancelAction)

@@ -165,9 +165,11 @@ In first use, a restore failed at its last step after the upload, because the qu
 
 Welcome opened at every launch on a Mac that uses only Git Sync, because **Not Now** closed the window without being remembered.
 
+When something saved could not be read or updated at launch, for example on a full disk, the app ran without its folders and Welcome asked for one. The chosen folder then replaced the saved list, so the others were gone with their settings. The app now loads everything again before it adds the folder, and changes nothing if that fails. History that cannot be read no longer keeps the app from watching. Welcome said "Watching" even when monitoring was paused or could not start. It now says that monitoring is paused, and why.
+
 Found while reviewing these changes: when an answer about a file could not be read, the check put back the file's state from before the question, and with it undid an Ignore or Mark Resolved clicked in the meantime. The file was tracked again, and Auto-fix could have repaired it. The app now looks for such a decision before it saves. Also, a stuck upload whose file is not on this Mac got the same Activity entry at every scan. It now gets one.
 
-The tests were checked by removing one safety check at a time. One of 173 removals stays unnoticed. It needs an edit in the middle of a read.
+The tests were checked by removing one safety check at a time. One of 188 removals stays unnoticed. It needs an edit in the middle of a read.
 
 ## Left as is, by policy
 

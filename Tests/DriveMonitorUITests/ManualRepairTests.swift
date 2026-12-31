@@ -631,7 +631,7 @@ import DriveMonitorCore
         let model = AppModel(callbacks: callbacks); model.desktopNotificationsEnabled = false
         await model.restoreSavedMonitoring()
         #expect(model.findings.map(\.id) == [finding.id])
-        #expect(model.lastErrorText != nil)
+        #expect(model.lastErrorText?.contains("saved folders") == false) // They did load, so the error isn't about them.
     }
 }
 

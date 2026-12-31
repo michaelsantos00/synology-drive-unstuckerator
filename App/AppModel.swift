@@ -221,8 +221,11 @@ public final class AppModel {
     /// Quitting closes Welcome too, but isn't an answer to it.
     @ObservationIgnored public var isQuitting = false
 
-    /// Whether the saved folders are known. Until then, having none says nothing.
+    /// Whether the saved folders are known. Until then, having none says nothing, and saving any would replace them.
     @ObservationIgnored private var foldersLoaded = false
+
+    /// Interrupted repairs are marked once: a later pass could take a repair that is running for one of them.
+    @ObservationIgnored private var operationsRestored = false
 
     /// Whether a folder was chosen in this session. While none is watched, it's being saved, or it couldn't be used or saved.
     @ObservationIgnored private var choseFolder = false
@@ -460,28 +463,14 @@ public final class AppModel {
         }
         if callbacks.scan != nil { freshScanRequiredSince = Date() }
         await refreshGitRecovery()
-        guard let loadRoots = callbacks.loadRoots else {
+        guard callbacks.loadRoots != nil else {
             needsRootConfirmation = watchedRoots.isEmpty
             return
         }
         do {
-            try await callbacks.restoreOperations?()
-            if let saved = try await callbacks.loadFindings?() { assignFindings(saved) }
-            if let events = try await callbacks.loadEvents?() { applyEventUpdate(events) }
-            await refreshRecovery()
-            let roots = try await loadRoots()
-            foldersLoaded = true
-            guard !roots.isEmpty else {
-                needsRootConfirmation = true
-                return
-            }
-            watchedRoots = roots
-            selectSettingsRoot(roots[0].id)
-            automaticRequeueEnabled = !automaticRevoked && roots.contains { $0.enabled && $0.automaticRequeueEnabled }
-            needsRootConfirmation = false
-            isPaused = callbacks.loadMonitoringPaused?() ?? false
-            monitoringEnabled = !isPaused
-            try await startMonitoring(roots, paused: isPaused)
+            try await loadSavedState()
+            guard !watchedRoots.isEmpty else { return }
+            try await startMonitoring(watchedRoots, paused: isPaused)
             if !isPaused, let scan = callbacks.scan {
                 // The engine is running; a startup scan that loses a race (a settings change restarts the
                 // engine, or another scan holds it) is not a reason to pause monitoring for the session.
@@ -495,7 +484,7 @@ public final class AppModel {
                     append(.compatibility, "The startup scan did not finish. Monitoring continues.", details: error.localizedDescription)
                 }
             }
-            if let events = try await callbacks.loadEvents?() {
+            if let events = try? await callbacks.loadEvents?() {
                 applyEventUpdate(events)
             }
             refreshDiskFreeSpace()
@@ -505,10 +494,37 @@ public final class AppModel {
             needsEngineRestart = true
             monitoringEnabled = false
             isPaused = true
-            lastErrorText = error.localizedDescription
+            lastErrorText = foldersLoaded ? error.localizedDescription
+                : "Your saved folders couldn’t be loaded. Choose one of them to try again. \(error.localizedDescription)"
             needsRootConfirmation = watchedRoots.isEmpty
             failed = true
         }
+    }
+
+    /// Loads everything monitoring starts from. The folders come last, so that one with auto-fix on is never known
+    /// without the repairs that are already on record.
+    private func loadSavedState() async throws {
+        if !operationsRestored {
+            try await callbacks.restoreOperations?()
+            operationsRestored = true
+        }
+        if let saved = try await callbacks.loadFindings?() { assignFindings(saved) }
+        // Monitoring doesn't need its history, so history that can't be read must not stop it.
+        do {
+            if let events = try await callbacks.loadEvents?() { applyEventUpdate(events) }
+        } catch {
+            append(.compatibility, "Earlier activity could not be loaded.", details: error.localizedDescription)
+        }
+        await refreshRecovery()
+        guard let roots = try await callbacks.loadRoots?() else { return }
+        foldersLoaded = true
+        needsRootConfirmation = roots.isEmpty
+        guard let first = roots.first else { return }
+        watchedRoots = roots
+        selectSettingsRoot(first.id)
+        automaticRequeueEnabled = !automaticRevoked && roots.contains { $0.enabled && $0.automaticRequeueEnabled }
+        isPaused = callbacks.loadMonitoringPaused?() ?? false
+        monitoringEnabled = !isPaused
     }
 
     public func applyRepairUpdate(_ finding: FindingSnapshot) {
@@ -592,22 +608,51 @@ public final class AppModel {
     }
 
     public func addRoot(_ url: URL) {
-        guard !savingConfiguration, !savingAutomaticSetting, !changingMonitoring else { return }
+        guard !savingConfiguration, !savingAutomaticSetting, !changingMonitoring, !isRestoring else { return }
         choseFolder = true
         callbacks.saveWelcomeDismissed?(false) // takes back an earlier Not Now, even if this folder can't be used or saved
-        guard let canonical = validatedFolder(url) else { return }
-        for existing in watchedRoots {
-            let path = URL(fileURLWithPath: existing.path).standardizedFileURL.resolvingSymlinksInPath().path
-            if canonical.path == path || canonical.path.hasPrefix(path == "/" ? "/" : path + "/") {
-                lastErrorText = "This folder is already covered by \(existing.displayName). Nested folders are included automatically."
+        guard let folder = validatedFolder(url) else { return }
+        if foldersLoaded || callbacks.loadRoots == nil { add(folder) } else { loadSavedStateAndAdd(folder) }
+    }
+
+    /// Saving replaces the whole list, so what couldn't be loaded at launch has to be loaded before a folder joins it.
+    private func loadSavedStateAndAdd(_ folder: URL) {
+        savingConfiguration = true
+        isRestoring = true
+        Task {
+            do {
+                defer { savingConfiguration = false; isRestoring = false }
+                try await loadSavedState()
+            } catch {
+                lastErrorText = "Your saved folders still can’t be loaded, so nothing was changed. \(error.localizedDescription)"
                 return
             }
-            if path.hasPrefix(canonical.path == "/" ? "/" : canonical.path + "/") {
-                lastErrorText = "This folder includes \(existing.displayName), which is already monitored. Choose a separate folder."
-                return
+            // Choosing one of the saved folders is how to bring all of them back.
+            if let saved = overlap(with: folder)?.root {
+                applyConfiguration(watchedRoots, selecting: saved.id, alreadySaved: true)
+            } else {
+                add(folder)
             }
         }
-        let root = WatchedRootSnapshot(id: UUID(), path: canonical.path, displayName: canonical.lastPathComponent,
+    }
+
+    /// The first watched folder that is this one, contains it, or is inside it, and why that rules this one out.
+    private func overlap(with folder: URL) -> (root: WatchedRootSnapshot, reason: String)? {
+        for existing in watchedRoots {
+            let path = URL(fileURLWithPath: existing.path).standardizedFileURL.resolvingSymlinksInPath().path
+            if folder.path == path || folder.path.hasPrefix(path == "/" ? "/" : path + "/") {
+                return (existing, "This folder is already covered by \(existing.displayName). Nested folders are included automatically.")
+            }
+            if path.hasPrefix(folder.path == "/" ? "/" : folder.path + "/") {
+                return (existing, "This folder includes \(existing.displayName), which is already monitored. Choose a separate folder.")
+            }
+        }
+        return nil
+    }
+
+    private func add(_ folder: URL) {
+        if let overlap = overlap(with: folder) { lastErrorText = overlap.reason; return }
+        let root = WatchedRootSnapshot(id: UUID(), path: folder.path, displayName: folder.lastPathComponent,
             enabled: true, extensions: FileFormatCatalog.extensions(enabledPresetIDs: ["video"], customText: ""),
             ignorePatterns: ["*_segment_*", "*__requeued-*", "* conflicted copy*", "*(conflict*"],
             minimumStableAge: 300, automaticRequeueEnabled: false)
@@ -1332,14 +1377,14 @@ public final class AppModel {
         applyConfiguration(roots)
     }
 
-    private func applyConfiguration(_ roots: [WatchedRootSnapshot], selecting selectedID: UUID? = nil) {
+    private func applyConfiguration(_ roots: [WatchedRootSnapshot], selecting selectedID: UUID? = nil, alreadySaved: Bool = false) {
         guard !savingConfiguration, !savingAutomaticSetting, !changingMonitoring else { return }
         savingConfiguration = true
         let paused = !needsRootConfirmation && isPaused
         Task {
             defer { savingConfiguration = false; refreshStatus(); scheduleAutomaticRepair() }
             do {
-                try await saveConfiguration(roots)
+                if !alreadySaved { try await saveConfiguration(roots) }
                 watchedRoots = roots
                 if let selectedID { selectSettingsRoot(selectedID) }
                 needsRootConfirmation = roots.isEmpty
