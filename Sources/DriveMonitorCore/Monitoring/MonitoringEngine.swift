@@ -310,6 +310,7 @@ public actor MonitoringEngine {
         // Path rules need no lease. Checking them first keeps temporary and ineligible files from
         // leaving a lock file behind, and from triggering store refreshes, on every file event.
         if let rejection = pathRuleRejection(path) { return rejection }
+        if origin == .scan, !manual, let decision = try await settledDecision(path) { return decision }
         do {
             let writes = storeWrites
             let decision = try await repairAccess.withAccess(to: path) {
@@ -338,6 +339,22 @@ public actor MonitoringEngine {
             return .rejected(reason: "The extension or ignore rules exclude this path.")
         }
         return nil
+    }
+
+    /// Most files in a scheduled scan need nothing: this version was ignored or resolved, or Synology reported it uploaded within the
+    /// last hour. Telling so only reads. A lease would write and remove a lock file for each of them, thousands of times every few minutes.
+    private func settledDecision(_ path: String) async throws -> MonitoringDecision? {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        guard let root = matchingRoot(path: url.path), let metadata = try? Self.metadata(url, root: root),
+              metadata.canonicalPath == url.path else { return nil }
+        let rows = try await store.findings(at: url.path).filter { $0.rootIdentifier == root.id }
+        // An open row is checked again, and one of an earlier version is closed. Both can write, so they need the lease.
+        guard !rows.contains(where: { Self.isUnresolved($0.disposition) }) else { return nil }
+        let current = rows.filter(metadata.matches)
+        guard current.isEmpty else { return current.allSatisfy { Self.isClosed($0.disposition) } ? Self.alreadyClosed : nil }
+        guard let cached = uploadedVersions[url.path], cached.metadata == metadata,
+              now().timeIntervalSince(cached.checkedAt) < Self.uploadedCacheLifetime else { return nil }
+        return .evaluated
     }
 
     private func evaluateLocked(path: String, manual: Bool, origin: CheckOrigin) async throws -> MonitoringDecision {
@@ -400,9 +417,7 @@ public actor MonitoringEngine {
             older.eligibilityBlockReason = "A newer observation tracks this path; this snapshot is retained as history."
             try await save(older)
         }
-        if !manual, let existing, [.ignored, .resolved, .requeueSucceeded].contains(existing.disposition) {
-            return .rejected(reason: "This source version has already been ignored or resolved.")
-        }
+        if !manual, let existing, Self.isClosed(existing.disposition) { return Self.alreadyClosed }
         // A stopped repair keeps its review state (and its recovery choices) until the user acts on it:
         // Check Again or a recovery choice. Background checks must not quietly make it fixable again.
         if origin != .targeted, let existing, existing.disposition == .requeueFailed {
@@ -429,10 +444,6 @@ public actor MonitoringEngine {
         }
         guard started, generation == workGeneration, !Task.isCancelled else {
             return .blocked(reason: "Monitoring changed before evaluation could start.")
-        }
-        if origin == .scan, !manual, existing == nil, let cached = uploadedVersions[canonical], cached.metadata == metadata,
-           now().timeIntervalSince(cached.checkedAt) < Self.uploadedCacheLifetime {
-            return .evaluated
         }
         uploadedVersions[canonical] = nil
         // A file with no failure on record that cannot be checked is not news; only targeted checks
@@ -507,7 +518,7 @@ public actor MonitoringEngine {
         finding.rawDiagnostic = result.standardOutput
         finding.errorDomain = item.uploadingErrorDomain
         finding.errorCode = item.uploadingErrorCode
-        let locallyClosed = [.ignored, .resolved, .requeueSucceeded].contains(finding.disposition)
+        let locallyClosed = Self.isClosed(finding.disposition)
 
         switch classification {
         case .uploaded:
@@ -542,7 +553,10 @@ public actor MonitoringEngine {
                 finding.lastConfirmedAt = nil
                 if !locallyClosed && finding.disposition != .existingNeedsReview { finding.disposition = .observing }
                 try await save(finding)
-                try await record(.requeueBlocked, findingID: finding.id, summary: "Failure confirmation blocked.", details: finding.eligibilityBlockReason)
+                // Logged once, not on every scan.
+                if existing?.disposition != finding.disposition || existing?.eligibilityBlockReason != finding.eligibilityBlockReason {
+                    try await record(.requeueBlocked, findingID: finding.id, summary: "Failure confirmation blocked.", details: finding.eligibilityBlockReason)
+                }
                 return .blocked(reason: finding.eligibilityBlockReason!)
             }
             let priorObservation = existing.flatMap { metadata.observation(from: $0) }
@@ -675,13 +689,16 @@ public actor MonitoringEngine {
         return .rejected(reason: "The file is no longer at this path.")
     }
 
+    /// Re-reads the row so an Ignore or Resolve made while the command ran is not overwritten.
     private func block(path: String, root: WatchedRootSnapshot, metadata: FileMetadata?, previous: FindingSnapshot?, reason: String, raw: String?) async throws -> MonitoringDecision {
+        let decided = try await store.findings(at: path).first { $0.id == previous?.id && Self.isClosed($0.disposition) }
+        let previous = decided ?? previous
         var finding = previous ?? metadata?.finding(root: root, at: now()) ?? FindingSnapshot(
             id: UUID(), canonicalPath: path, filename: URL(fileURLWithPath: path).lastPathComponent,
             rootIdentifier: root.id, fileSize: 0, modificationDate: .distantPast, firstDetectedAt: now(),
             lastCheckedAt: now(), providerState: "Source metadata unavailable", confirmationCount: 0,
             attemptCount: 0, disposition: .compatibilityBlocked)
-        if ![.ignored, .resolved, .requeueSucceeded].contains(finding.disposition) { finding.disposition = .compatibilityBlocked }
+        if !Self.isClosed(finding.disposition) { finding.disposition = .compatibilityBlocked }
         finding.lastCheckedAt = now()
         finding.providerState = "Verification blocked"
         finding.eligibilityBlockReason = reason.isEmpty ? "Provider output cannot be interpreted safely." : reason
@@ -970,6 +987,12 @@ public actor MonitoringEngine {
         return root.ignorePatterns.contains { pattern in
             fnmatch(pattern, url.lastPathComponent, 0) == 0 || fnmatch(pattern, url.path, 0) == 0
         }
+    }
+
+    private static let alreadyClosed = MonitoringDecision.rejected(reason: "This source version has already been ignored or resolved.")
+
+    private static func isClosed(_ disposition: FindingDisposition) -> Bool {
+        [.ignored, .resolved, .requeueSucceeded].contains(disposition)
     }
 
     private static func isUnresolved(_ disposition: FindingDisposition) -> Bool {

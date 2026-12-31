@@ -183,6 +183,11 @@ public final class StoredRoot {
 
 @ModelActor
 public actor FindingRepository: FindingStoring {
+    /// The latest check of each row, if it changed nothing and wasn't saved. Every save costs tens of kilobytes, and scans check open
+    /// rows every few minutes, so only one such check an hour is saved. Quitting loses the others, which leaves an older check time.
+    private var rechecks: [UUID: FindingSnapshot] = [:]
+    private static let recheckSaveInterval: TimeInterval = 60 * 60
+
     public init(inMemory: Bool, storageDirectory: URL? = nil) throws {
         let schema = Schema([StoredFinding.self, StoredActivity.self, StoredRoot.self])
         let configuration: ModelConfiguration
@@ -209,24 +214,40 @@ public actor FindingRepository: FindingStoring {
     public func upsert(_ finding: FindingSnapshot) async throws {
         let id = finding.id
         let query = FetchDescriptor<StoredFinding>(predicate: #Predicate { $0.id == id })
-        if let stored = try modelContext.fetch(query).first { stored.update(from: finding) }
-        else { modelContext.insert(StoredFinding(finding)) }
+        if let stored = try modelContext.fetch(query).first {
+            if let saved = try? stored.snapshot(), saved.differsOnlyInCheck(from: finding),
+               (0..<Self.recheckSaveInterval).contains(finding.lastCheckedAt.timeIntervalSince(saved.lastCheckedAt)) {
+                // Never saved later on: a check holds the path's lease only now, and another running copy could change the row after it.
+                rechecks[id] = finding
+                return
+            }
+            stored.update(from: finding)
+        } else { modelContext.insert(StoredFinding(finding)) }
         try persist()
+        rechecks[id] = nil
     }
 
     public func findings(matching disposition: FindingDisposition? = nil) async throws -> [FindingSnapshot] {
-        var query = FetchDescriptor<StoredFinding>(sortBy: [SortDescriptor(\.lastCheckedAt, order: .reverse)])
+        var query = FetchDescriptor<StoredFinding>()
         if let disposition {
             let raw = disposition.rawValue
             query.predicate = #Predicate { $0.dispositionRawValue == raw }
         }
-        return try modelContext.fetch(query).map { try $0.snapshot() }
+        return try snapshots(query)
     }
 
     public func findings(at path: String) async throws -> [FindingSnapshot] {
-        let query = FetchDescriptor<StoredFinding>(predicate: #Predicate { $0.canonicalPath == path },
-            sortBy: [SortDescriptor(\.lastCheckedAt, order: .reverse)])
-        return try modelContext.fetch(query).map { try $0.snapshot() }
+        try snapshots(FetchDescriptor(predicate: #Predicate { $0.canonicalPath == path }))
+    }
+
+    /// The saved rows with their latest checks, the newest check first.
+    private func snapshots(_ query: FetchDescriptor<StoredFinding>) throws -> [FindingSnapshot] {
+        try modelContext.fetch(query).map {
+            let saved = try $0.snapshot()
+            guard let recheck = rechecks[saved.id], recheck.lastCheckedAt >= saved.lastCheckedAt,
+                  saved.differsOnlyInCheck(from: recheck) else { return saved }
+            return recheck
+        }.sorted { $0.lastCheckedAt > $1.lastCheckedAt }
     }
 
     public func remove(id: UUID) async throws {
@@ -237,7 +258,7 @@ public actor FindingRepository: FindingStoring {
     }
 
     public func finding(id: UUID) async throws -> FindingSnapshot? {
-        try modelContext.fetch(FetchDescriptor<StoredFinding>(predicate: #Predicate { $0.id == id })).first?.snapshot()
+        try snapshots(FetchDescriptor(predicate: #Predicate { $0.id == id })).first
     }
 
     public func append(_ event: ActivityEvent) async throws {

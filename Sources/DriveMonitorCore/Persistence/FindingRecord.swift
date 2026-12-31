@@ -80,6 +80,16 @@ public struct FindingSnapshot: Equatable, Sendable, Codable, Identifiable {
         self.uploadVerifiedAt = uploadVerifiedAt
         self.rawDiagnostic = rawDiagnostic
     }
+
+    /// Whether `other` says the same as this row, apart from when Synology was asked and the text it answered with.
+    func differsOnlyInCheck(from other: FindingSnapshot) -> Bool {
+        var other = other
+        other.lastCheckedAt = lastCheckedAt
+        other.rawDiagnostic = rawDiagnostic
+        // Two checks confirm a failure. Finding it again after that says nothing new.
+        if confirmationCount >= 2 { other.lastConfirmedAt = lastConfirmedAt }
+        return self == other
+    }
 }
 
 public enum ActivityKind: String, Codable, Sendable, CaseIterable {

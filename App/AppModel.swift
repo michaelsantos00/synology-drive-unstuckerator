@@ -51,6 +51,9 @@ public struct MonitorCallbacks {
     public var restoreEmptiedFiles: (([String], URL?) async -> Void)?
     public var cancelEmptiedFileRestores: (([String]?) async -> Void)?
     public var setEmptiedFilesIgnored: ((Bool, [String]) async throws -> Void)?
+    /// Whether Welcome was closed before, which keeps it closed at launch.
+    public var loadWelcomeDismissed: (() -> Bool)?
+    public var saveWelcomeDismissed: ((Bool) -> Void)?
     public init() {}
 }
 
@@ -207,9 +210,27 @@ public final class AppModel {
         if activitySelection == id, !activityFilter.includes(finding) { activityFilter = .containing(finding) }
     }
 
+    /// Whether nothing is in use yet. Git Sync works without a watched folder.
+    private var needsSetup: Bool { needsRootConfirmation && !gitRecovery.settings.hasFolders }
+
     /// Opening the app again while it runs shows something instead of silently doing nothing.
     public func handleReopen() {
-        present(needsRootConfirmation ? .welcome : .activity)
+        present(needsSetup ? .welcome : .activity)
+    }
+
+    /// Quitting closes Welcome too, but isn't an answer to it.
+    @ObservationIgnored public var isQuitting = false
+
+    /// Whether the saved folders are known. Until then, having none says nothing.
+    @ObservationIgnored private var foldersLoaded = false
+
+    /// Whether a folder was chosen in this session. While none is watched, it's being saved, or it couldn't be used or saved.
+    @ObservationIgnored private var choseFolder = false
+
+    /// Closing Welcome without choosing a folder, with Not Now or otherwise, means it shouldn't open by itself again.
+    public func welcomeClosed() {
+        guard needsRootConfirmation, foldersLoaded, !choseFolder, !isQuitting else { return }
+        callbacks.saveWelcomeDismissed?(true)
     }
 
     public func dismissError() { lastErrorText = nil }
@@ -429,11 +450,13 @@ public final class AppModel {
     }
 
     public func restoreSavedMonitoring() async {
+        var failed = false
         defer {
             isRestoring = false
             scheduleAutomaticRepair()
-            // A menu-bar app shows nothing at launch; first-run setup needs a window to be found.
-            if needsRootConfirmation { present(.welcome) }
+            // A menu-bar app shows nothing at launch. First-run setup needs a window to be found, and so does an error that
+            // keeps the saved folders from loading.
+            if needsRootConfirmation, failed || (needsSetup && callbacks.loadWelcomeDismissed?() != true) { present(.welcome) }
         }
         if callbacks.scan != nil { freshScanRequiredSince = Date() }
         await refreshGitRecovery()
@@ -447,6 +470,7 @@ public final class AppModel {
             if let events = try await callbacks.loadEvents?() { applyEventUpdate(events) }
             await refreshRecovery()
             let roots = try await loadRoots()
+            foldersLoaded = true
             guard !roots.isEmpty else {
                 needsRootConfirmation = true
                 return
@@ -483,6 +507,7 @@ public final class AppModel {
             isPaused = true
             lastErrorText = error.localizedDescription
             needsRootConfirmation = watchedRoots.isEmpty
+            failed = true
         }
     }
 
@@ -568,6 +593,8 @@ public final class AppModel {
 
     public func addRoot(_ url: URL) {
         guard !savingConfiguration, !savingAutomaticSetting, !changingMonitoring else { return }
+        choseFolder = true
+        callbacks.saveWelcomeDismissed?(false) // takes back an earlier Not Now, even if this folder can't be used or saved
         guard let canonical = validatedFolder(url) else { return }
         for existing in watchedRoots {
             let path = URL(fileURLWithPath: existing.path).standardizedFileURL.resolvingSymlinksInPath().path
