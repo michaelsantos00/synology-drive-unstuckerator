@@ -97,6 +97,10 @@ public struct MonitorSettingsView: View {
                         Button("Manage…") { section = .folders }
                     }
                 }
+                Toggle(isOn: Binding(get: { model.retriesInterruptedDownloads }, set: { model.setRetriesInterruptedDownloads($0) })) {
+                    Text("Retry downloads that Synology Drive deletes")
+                    Text("It can delete a large download while it’s still running. The file then stays online-only, without an error. The app notices and downloads it again at a quiet moment.")
+                }
             }
             Section("Auto-fix") {
                 LabeledContent {
@@ -127,7 +131,7 @@ public struct MonitorSettingsView: View {
         .formStyle(.grouped)
         .disabled(busy)
         .safeAreaInset(edge: .bottom, spacing: 0) { errorBanner }
-        .frame(width: 600, height: 690)
+        .frame(width: 600, height: 740)
     }
 
     private var automaticFolders: [String] {

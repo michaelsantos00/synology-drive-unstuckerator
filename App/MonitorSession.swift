@@ -11,6 +11,7 @@ public final class MonitorSession {
     private let catalog: SynologyCatalog?
     private let emptiedFiles: EmptiedFileService?
     private let emptiedFilesError: String?
+    private let interruptedDownloads: InterruptedDownloadService?
     private let progress = RepairProgress()
     private let environment: ManualRequeueAction.Environment
     private let verificationTask: Task<Void, Never>
@@ -42,10 +43,16 @@ public final class MonitorSession {
                 return try? await repository.roots().filter(\.enabled).map(\.path)
             }
             emptiedFilesError = nil
+            interruptedDownloads = InterruptedDownloadService(catalog: catalog) {
+                guard !UserDefaults.standard.bool(forKey: "monitoringPaused"),
+                      UserDefaults.standard.object(forKey: AppModel.retriesInterruptedDownloadsKey) as? Bool ?? true else { return nil }
+                return try? await repository.roots().filter(\.enabled).map(\.path)
+            }
         } catch {
             // Independent as well: upload repair works without it.
             catalog = nil
             emptiedFiles = nil
+            interruptedDownloads = nil
             emptiedFilesError = error.localizedDescription
         }
         let progress = self.progress
@@ -153,6 +160,7 @@ public final class MonitorSession {
             callbacks.cancelEmptiedFileRestores = { ids in await emptiedFiles.cancel(ids) }
             callbacks.setEmptiedFilesIgnored = { isIgnored, ids in try await emptiedFiles.setIgnored(isIgnored, ids: ids) }
         }
+        callbacks.stopInterruptedDownloads = { [interruptedDownloads] in await interruptedDownloads?.stopRetrying() }
         callbacks.loadUnavailableRoots = { [engine] in await engine.unavailableRootIDs }
         callbacks.startPaused = { [engine] roots, paused in try await engine.start(roots: roots, paused: paused, persist: false, allowUnavailable: true) }
         callbacks.saveRoots = { [repository] roots in
@@ -269,6 +277,7 @@ public final class MonitorSession {
     public func shutdown() async {
         await gitRecovery?.shutdown()
         await emptiedFiles?.shutdown()
+        await interruptedDownloads?.shutdown()
     }
 
     deinit { purgeTask.cancel(); verificationTask.cancel(); wakeTask?.cancel() }
@@ -303,6 +312,18 @@ public final class MonitorSession {
             await emptiedFiles.start()
         } else {
             model.applyEmptiedFiles(EmptiedFilesSnapshot(problem: emptiedFilesError))
+        }
+        if let interruptedDownloads {
+            await interruptedDownloads.setHandlers(
+                onSnapshot: { [weak model] snapshot in
+                    await MainActor.run { model?.applyInterruptedDownloads(snapshot) }
+                },
+                onActivity: { [repository, weak model] event in
+                    try? await repository.append(event)
+                    await MainActor.run { model?.applyInterruptedDownloadActivity(event) }
+                }
+            )
+            await interruptedDownloads.start()
         }
         wakeTask = Task { @MainActor [weak model] in
             for await _ in NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification).map({ _ in true }) {

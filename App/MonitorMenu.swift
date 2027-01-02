@@ -113,7 +113,7 @@ public struct MonitorMenu: View {
     @ViewBuilder private var notices: some View {
         let emptied = model.emptiedFiles.files.count
         if !model.unreadableOperationFiles.isEmpty || model.rootAvailabilityText != nil || emptied > 0
-            || model.lowDiskWarning != nil || model.lastErrorText != nil {
+            || model.interruptedDownloadsText != nil || model.lowDiskWarning != nil || model.lastErrorText != nil {
             Section {
                 if !model.unreadableOperationFiles.isEmpty {
                     MenuNote(symbol: "lock.trianglebadge.exclamationmark",
@@ -127,6 +127,10 @@ public struct MonitorMenu: View {
                     MenuNote(symbol: ActivityFilter.emptied.symbolName,
                              text: "\(emptied == 1 ? "1 file is" : "\(emptied) files are") empty on this Mac, but not on the NAS.")
                     Button("Review Empty Files…") { showActivity(filter: .emptied) }
+                }
+                if let text = model.interruptedDownloadsText {
+                    MenuNote(symbol: "arrow.down.circle", text: text)
+                    Button("Don’t Download Again") { model.stopInterruptedDownloads() }
                 }
                 if let warning = model.lowDiskWarning {
                     MenuNote(symbol: "internaldrive", text: warning)

@@ -51,6 +51,8 @@ public struct MonitorCallbacks {
     public var restoreEmptiedFiles: (([String], URL?) async -> Void)?
     public var cancelEmptiedFileRestores: (([String]?) async -> Void)?
     public var setEmptiedFilesIgnored: ((Bool, [String]) async throws -> Void)?
+    /// Calls off the downloads that are started again. They arrive through `applyInterruptedDownloads`.
+    public var stopInterruptedDownloads: (() async -> Void)?
     /// Whether Welcome was closed before, which keeps it closed at launch.
     public var loadWelcomeDismissed: (() -> Bool)?
     public var saveWelcomeDismissed: ((Bool) -> Void)?
@@ -146,6 +148,15 @@ public final class AppModel {
     /// Replaced in tests: real notifications need the packaged app.
     @ObservationIgnored var notifyAboutEmptiedFiles: (_ title: String, _ body: String) -> Void = {
         FindingNotifier.notify(title: $0, body: $1, findingID: nil, list: .emptied)
+    }
+    /// Files that are downloaded again because Synology Drive deleted their download.
+    public private(set) var interruptedDownloads = InterruptedDownloadsSnapshot()
+    public private(set) var retriesInterruptedDownloads = UserDefaults.standard.object(forKey: AppModel.retriesInterruptedDownloadsKey) as? Bool ?? true
+    nonisolated static let retriesInterruptedDownloadsKey = "retriesInterruptedDownloads"
+    /// What was downloaded since the last notification about it.
+    @ObservationIgnored private var downloadSummaries: [String] = []
+    @ObservationIgnored var notifyAboutDownloads: (_ title: String, _ body: String) -> Void = {
+        FindingNotifier.notify(title: $0, body: $1, findingID: nil)
     }
     @ObservationIgnored private var gitRecoveryRevision = 0
     @ObservationIgnored private var gitSaveError: String?
@@ -595,6 +606,11 @@ public final class AppModel {
         UserDefaults.standard.set(value, forKey: "lowDiskWarningThresholdGiB")
     }
 
+    public func setRetriesInterruptedDownloads(_ enabled: Bool) {
+        retriesInterruptedDownloads = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.retriesInterruptedDownloadsKey)
+    }
+
     public func chooseFolder() {
         guard !savingConfiguration, !savingAutomaticSetting, !changingMonitoring else { return }
         guard let folder = pickFolder() else { return }
@@ -802,6 +818,37 @@ public final class AppModel {
         Task {
             do { try await callbacks.setEmptiedFilesIgnored?(isIgnored, ids) } catch { lastErrorText = error.localizedDescription }
         }
+    }
+
+    // MARK: - Interrupted downloads
+
+    public func applyInterruptedDownloads(_ snapshot: InterruptedDownloadsSnapshot) {
+        interruptedDownloads = snapshot
+        // Several files often lose their downloads together. That ends in one notification, not one for each.
+        guard snapshot.files.isEmpty, let last = downloadSummaries.last else { return }
+        if desktopNotificationsEnabled {
+            notifyAboutDownloads("Download finished", downloadSummaries.count == 1 ? last : "Downloaded \(downloadSummaries.count) files.")
+        }
+        downloadSummaries = []
+    }
+
+    public func applyInterruptedDownloadActivity(_ event: ActivityEvent) {
+        applyEventUpdate([event])
+        if event.kind == .recovery { downloadSummaries.append(event.summary) }
+        else if event.kind == .requeueFailed, desktopNotificationsEnabled { notifyAboutDownloads("Download stopped", event.summary) }
+    }
+
+    public func stopInterruptedDownloads() {
+        Task { await callbacks.stopInterruptedDownloads?() }
+    }
+
+    /// What the menu says while files are downloaded again.
+    var interruptedDownloadsText: String? {
+        let files = interruptedDownloads.files
+        guard let first = files.first else { return nil }
+        let isOne = files.count == 1, name = isOne ? "“\(MenuText.truncated(first.filename, limit: 36))”" : "\(files.count) files"
+        let state = files.contains(where: \.isDownloading) ? "\(isOne ? "is" : "are") being downloaded again." : "will be downloaded again at a quiet moment."
+        return "\(name) \(state) Synology Drive deleted the \(isOne ? "download" : "downloads") halfway."
     }
 
     public func removeRoot(_ id: UUID) {
