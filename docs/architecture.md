@@ -90,6 +90,29 @@ No app can save to the old file anymore → delete it → result in Activity →
 
 The last step also finishes or undoes a restore after a crash. It can run any number of times.
 
+Downloading again what Synology Drive deleted is a fourth pipeline. It keeps nothing on disk.
+
+```
+Every 3 seconds: does a Synology File Provider process have a file open for writing that isn't one of its records?
+        │  still there at the next look, in the synced folder of a watched folder
+        ▼
+Listen for macOS's download progress at every folder there with online-only files of 50 MB or more
+        │
+        ▼
+Every second: match each reported download to the open file that is as large as what has arrived
+        │
+        ├─ the download ends and the file is here  →  done, nothing to say
+        ├─ someone cancels it  →  forget the file
+        ▼
+Two looks in a row: the open file has no name anymore (or: everything arrived, but the file isn't here 20 seconds later)
+        │
+        ▼
+Cancel the download → wait 40 seconds or more → wait until Synology Drive's background tasks are quiet
+        │
+        ▼
+Ask macOS for the file again, up to 10 failed downloads → result in Activity
+```
+
 ## Modules
 
 - `FileProvider/` parses NeXT-style `evaluate` text and the aggregate dump summary. The parser never repairs a file.
@@ -100,6 +123,7 @@ The last step also finishes or undoes a restore after a crash. It can run any nu
 - `GitRecovery/` tails and parses Synology's classic sync daemon log, validates the paths and checksums of Git's read-only files, journals temporary permission changes, and restores the exact original mode. It has its own settings, journal folder, and UI scope; it never uses `FindingSnapshot`, `RequeueJournal`, or retry siblings. `GitFolderCoverage` tells whether Synology's classic engine syncs a chosen folder at all.
 - `Synology/` reads what Synology Drive has on record on this Mac, always from private clones of its SQLite files: the list of synced folders and, for on-demand folders, each file's size, date, and content hash.
 - `EmptiedFiles/` finds files that are empty here but not on the NAS, and restores them. `EmptiedFileService` is the actor that searches and queues, `EmptiedFileRestorer` does one restore and cleans up after it, `EmptiedFileStore` saves choices and the one restore in progress for every running copy of the app, and `EmptiedFileSystem` is everything it asks of macOS. Its records are separate from the upload repairs' so that an earlier build can still read those.
+- `Downloads/` notices downloads that Synology Drive deletes while they are running, and starts them again. `InterruptedDownloadService` is the actor that decides, `SynologyTransferProbe` sees what Synology Drive is writing by the files its processes have open, `DownloadReports` receives the progress macOS publishes for downloads, and `DownloadSystem` is everything the service asks of macOS. macOS delivers progress only to those who listen at the file or at the folder it is directly in, so the service searches the watched folders first. It does that only once a download it doesn't know runs for longer than a few seconds.
 
 `AutomaticRepairCoordinator` owns version dispatch and transient preflight cooldown policy. Durable operation records enforce committed ownership across launches. The session runs bounded follow-up for final filename acknowledgment even while new monitoring/repair dispatch is paused.
 
@@ -124,4 +148,4 @@ Each check records whether it wrote to the store, and the UI refreshes only when
 
 ## Tests
 
-`swift test` covers the parser against a captured `evaluate` transcript, confirmation (including "do not demote an actionable finding"), the planner, the executor with a fake command runner, the finalizer, and the undo archive. Git recovery tests use temporary Git object-store files and synthetic daemon logs: permission transactions, checksum rejection, timeout restoration, launch recovery, and log rotation-adjacent parsing. Restore tests run against `SynologyStandIn`: real files in a temporary folder, SQLite files laid out like Synology's, and a File Provider that follows files by inode and can have the wrong size on record. Tests do not talk to a live File Provider or Synology Drive.
+`swift test` covers the parser against a captured `evaluate` transcript, confirmation (including "do not demote an actionable finding"), the planner, the executor with a fake command runner, the finalizer, and the undo archive. Git recovery tests use temporary Git object-store files and synthetic daemon logs: permission transactions, checksum rejection, timeout restoration, launch recovery, and log rotation-adjacent parsing. Restore tests run against `SynologyStandIn`: real files in a temporary folder, SQLite files laid out like Synology's, and a File Provider that follows files by inode and can have the wrong size on record. Download tests let time pass one second at a time in a stand-in for macOS and Synology Drive. Tests do not talk to a live File Provider or Synology Drive.

@@ -47,10 +47,37 @@ struct LocalFileState: Equatable, Sendable {
 }
 
 enum EmptyFileSearch {
-    /// Every regular file of 0 bytes in `folder`, and the folders inside it that couldn't be read. It downloads nothing: folders
-    /// macOS shows only as placeholders are skipped, and this thread asks macOS to fail rather than download anything it would
-    /// otherwise need.
+    /// Every regular file of 0 bytes in `folder`, and the folders inside it that couldn't be read.
     static func files(in folder: String) throws -> (empty: [String], unread: Set<String>) {
+        var empty: [String] = []
+        let unread = try FolderTree.files(in: folder) { entry in
+            guard entry.pointee.fts_statp.pointee.st_size == 0 else { return }
+            let path = String(cString: entry.pointee.fts_path)
+            if !path.contains(".__requeued-") { empty.append(path) }
+        }
+        return (empty, unread)
+    }
+}
+
+enum OnlineOnlySearch {
+    /// The folders in `folder`, itself included, that directly contain an online-only file of at least `size` bytes.
+    static func folders(in folder: String, withFilesOf size: Int64) throws -> Set<String> {
+        var found: Set<String> = []
+        try FolderTree.files(in: folder) { entry in
+            let file = entry.pointee.fts_statp.pointee
+            guard file.st_size >= size, file.st_flags & UInt32(SF_DATALESS) != 0 else { return }
+            found.insert((String(cString: entry.pointee.fts_path) as NSString).deletingLastPathComponent)
+        }
+        return found
+    }
+}
+
+enum FolderTree {
+    /// Goes through every regular file in `folder` and returns the folders inside it that couldn't be read. It downloads nothing:
+    /// folders macOS shows only as placeholders are skipped, and this thread asks macOS to fail rather than download anything it
+    /// would otherwise need.
+    @discardableResult
+    static func files(in folder: String, _ visit: (UnsafeMutablePointer<FTSENT>) -> Void) throws -> Set<String> {
         let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
         guard setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -62,7 +89,7 @@ enum EmptyFileSearch {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         defer { fts_close(tree) }
-        var empty: [String] = [], unread: Set<String> = []
+        var unread: Set<String> = []
         while let entry = fts_read(tree) {
             let kind = Int32(entry.pointee.fts_info)
             switch kind {
@@ -75,15 +102,13 @@ enum EmptyFileSearch {
                 unread.insert(kind == FTS_NS ? (path as NSString).deletingLastPathComponent : path)
             case FTS_D where entry.pointee.fts_statp.pointee.st_flags & UInt32(SF_DATALESS) != 0:
                 fts_set(tree, entry, FTS_SKIP)
-            case FTS_F where entry.pointee.fts_statp.pointee.st_size == 0:
-                let path = String(cString: entry.pointee.fts_path)
-                if !path.contains(".__requeued-") { empty.append(path) }
+            case FTS_F: visit(entry)
             default: break
             }
         }
         // At the end this is 0. Otherwise the search stopped halfway.
         guard errno == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        return (empty, unread)
+        return unread
     }
 }
 

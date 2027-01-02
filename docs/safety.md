@@ -76,10 +76,22 @@ These rules are part of the product. They are not suggestions.
 - While the synced folder is unavailable, an interrupted restore waits, and no other starts. The list says so, and also when a restore cannot be finished for another reason. It is tried again every minute.
 - A restore, its cleanup, an upload repair, and Undo take the same per-path lease, so two of them never work on one file. The leases and the restore record count for every running copy of the app: none cleans up a restore another one is still working on, or starts a second one beside it.
 
+## Downloads that Synology Drive deletes
+
+- Stop a download only when its file has no name anymore at two looks in a row. Synology Drive cannot finish such a download. Any other one is left alone, however slow it is.
+- When two downloads are about equally far along and only one of them lost its file, wait until they can be told apart.
+- Start a download again only if it was lost that way, or if everything arrived and the file still isn't here. A lost connection or a full disk is macOS's business.
+- A download that someone cancels stays canceled, in Finder or from the menu, and also when the app started it.
+- Ask for a file only while it is the same item (inode) in a watched folder and still online-only. This never changes a file, here or on the NAS.
+- Wait at least 40 seconds before asking for a file again, and longer after each failure. The NAS turns down requests for the same file that follow each other within a few seconds. Stop after 10 failed downloads.
+- Look only. The probe lists the open files of the user's own Synology File Provider processes. It does not open, link, move, or delete their temporary files, and it sends those processes nothing.
+- Leave the copies of a restore alone. It asks for its own downloads again.
+
 ## Processes and commands
 
 - The only File Provider command the app may run is `/usr/bin/fileproviderctl` with the arguments `evaluate` and one path. Arguments are passed as an array. Paths are never interpolated into a shell string.
 - Do not run `fileproviderctl repair` or `fileproviderctl check`.
+- Of the system log, read only whether a background task of Synology Drive's File Provider began or ended in the last 35 seconds, with `/usr/bin/log show` and a fixed filter. Only administrators may read it. Without an answer the app goes by time alone.
 - Do not signal `fileproviderd`, `cloud-drive-eventd`, or any Synology process. `cloud-drive-eventd` is setuid root.
 - Do not edit Synology's SQLite databases or File Provider caches.
 - Do not open Synology's databases either: SQLite may write to a database it opens. Clone the database and its log on the same volume, make sure the database did not change meanwhile, read the clone, and delete it. This covers the file records and the list of synced folders, which Git Sync's settings also use.

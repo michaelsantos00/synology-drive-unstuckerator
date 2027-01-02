@@ -2,7 +2,7 @@
 
 ![Synology Drive Unstuckerator: a dark-blue arrow beside a light-blue D](Brand/banner.png)
 
-Synology Drive Unstuckerator is a menu-bar utility for macOS. It watches folders you choose inside Synology Drive, records permanent File Provider upload failures, and can publish one verified retry copy of a file that Synology has stopped uploading. It also finds files that macOS emptied on this Mac while the NAS still has their contents, and restores them when you ask.
+Synology Drive Unstuckerator is a menu-bar utility for macOS. It watches folders you choose inside Synology Drive, records permanent File Provider upload failures, and can publish one verified retry copy of a file that Synology has stopped uploading. It also finds files that macOS emptied on this Mac while the NAS still has their contents, and restores them when you ask. And when Synology Drive deletes a large download while it's still running, it downloads the file again.
 
 The name, mark, and colors are in [docs/brand.md](docs/brand.md).
 
@@ -22,6 +22,7 @@ Synology Drive Unstuckerator:
 6. Offers **Undo** for 6 hours after final-name upload acknowledgment, while the replacement remains unchanged. Undo refuses to displace a newer edit. Interrupted operations, legacy archives, and parked recovery copies stay outside automatic expiry; Activity → Retained Files shows them and offers Reveal in Finder and Export Copy. After Undo, the restored original is checked again like any other file.
 7. Has a separate, opt-in **Git Sync** recovery for Synology's `locked/no permission` retry loop on the files Git makes read-only: objects, packs, and commit graphs. It verifies the exact Git file, temporarily adds owner write (`0444` → `0644`), waits for Synology to confirm the download, then restores `0444`. It never writes the file's contents and does not use the retry-copy/Undo pipeline.
 8. Finds files that are **empty on this Mac but not on the NAS** and offers **Restore**. A new copy with the same contents takes the empty file's place, but only after Synology Drive has uploaded it and it has survived being cleared and downloaded again. See [Files that are empty on this Mac](#files-that-are-empty-on-this-mac).
+9. Notices **downloads that Synology Drive deletes** while they are still running, and starts them again at a quiet moment. See [Downloads that Synology Drive deletes](#downloads-that-synology-drive-deletes).
 
 Nothing is removed before Synology reports the replacement uploaded. The original is not overwritten in place.
 
@@ -127,6 +128,19 @@ Limits:
 - A restore needs free space for two copies of the file plus the 20 GiB reserve.
 - Folders that macOS shows only as placeholders are skipped, because looking inside would download them. Folders the app is not allowed to read cannot be checked either, and the list says so.
 
+## Downloads that Synology Drive deletes
+
+Synology Drive keeps a download in a folder for temporary files until it is complete. It empties that folder each time one of its background tasks ends, and again 30 seconds after the task began. A download that is running at that moment loses its file. All on-demand folders share the one for temporary files, so a task for one of them can delete the downloads of another. Synology Drive only notices when everything has arrived: the file stays online-only, and macOS shows no error. The larger the file, the more likely this is. Nothing happens to the file on the NAS. This was seen with Synology Drive 4.0 (17894).
+
+1. In watched folders, the app notices within a few seconds when a download of 50 MB or more has lost its file. It doesn't matter who started it.
+2. It stops that download, because the rest would be transferred for nothing.
+3. It waits at least 40 seconds, and then for a moment when none of Synology Drive's background tasks began or ended in the last half minute. If there is no such moment for 10 minutes, it goes ahead anyway.
+4. It asks macOS for the file again. If that download is lost as well, it waits longer before the next one. After 10 failed downloads it stops and says so.
+
+The menu shows the files that are downloaded again. **Don’t Download Again** there calls it off, and so does stopping the download in Finder. Activity records the lost download and how it ended. An app that was waiting for the file gets an error when the lost download is stopped, just as it would at the end; open the file again once it is here.
+
+Turn this off in **Settings → General → Retry downloads that Synology Drive deletes**. It is also off while monitoring is paused. Downloads that fail for another reason, such as a lost connection, are left to macOS.
+
 ## Where data lives
 
 All of this is outside the synced folder:
@@ -146,12 +160,13 @@ The first launch under this name moves a folder left behind by an earlier name, 
 
 ## Safety limits
 
-- The tool only runs `/usr/bin/fileproviderctl evaluate`. It does not run `fileproviderctl repair`.
+- The only File Provider command the tool runs is `/usr/bin/fileproviderctl evaluate`. It does not run `fileproviderctl repair`.
 - Git Sync does not use a shell or a Git subprocess. Its only mutation is a checked `0444` → `0644` permission grant on an authorized, integrity-checked file in a `.git` object store, followed by restoration of `0444`. The record is durable before the change, and launch/quit recovery restores interruptions.
 - Restoring an empty file asks macOS to clear two kinds of file only: the new copy it just uploaded, and a restored file that was online-only before. Synology Drive's databases are never opened or changed; the app reads short-lived private copies of them.
 - Exit code 0 from `evaluate` is not treated as "healthy". The parser requires one complete `fileproviderItems` dictionary and fails closed on output it does not understand.
 - A fix refuses to publish on insufficient free space. When the same-volume clone check passes, the required headroom is the configured reserve (20 GiB by default, floored at 1 GiB), because a clone does not need a second full copy of the bytes. Otherwise it requires at least the greater of twice the file size and the file size plus reserve. Cross-volume staging is blocked.
 - The source and the staged copy are both SHA-256 hashed and compared before publication. This is not a checksum of the file on the NAS. A hash mismatch or a failed move stops the attempt and leaves the staged file in place for inspection, listed under **Retained Files** until **Keep Current Original** (or **Retain Staged Copy and Close…** on that repair's row) moves it into retained storage; a cross-volume stage is blocked before staging begins. Undo removes the record of the archive it restored, so Retained Files lists only copies that still exist.
+- To notice a deleted download, the app asks macOS which files Synology Drive's File Provider processes have open, and how far macOS says its downloads are. Before it starts one again, it reads in the system log whether one of their background tasks just began or ended. It doesn't open Synology Drive's temporary files and doesn't send anything to those processes.
 - This repository must not be added as a watched root. It is source code, not a Drive library.
 
 The current hardening work, migration behavior, and remaining acceptance checks are in [docs/hardening.md](docs/hardening.md).
